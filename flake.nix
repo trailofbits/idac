@@ -25,9 +25,20 @@
       packages = forAllSystems (pkgs:
         let
           python = pkgs.python312;
-          pythonSet = (pkgs.callPackage pyproject-nix.build.packages { inherit python; })
-            .overrideScope workspaceOverlay;
-          idaRuntimeLibs = pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.stdenv.cc.cc.libgcc ];
+          pythonSet = (pkgs.callPackage pyproject-nix.build.packages { inherit python; }).overrideScope (
+            pkgs.lib.composeExtensions workspaceOverlay (_final: prev: pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              idapro = prev.idapro.overrideAttrs (old: {
+                # libidalib is supplied by the user's IDA installation. Load its C++
+                # runtime here so the dependency is local to processes that import idapro.
+                postInstall = (old.postInstall or "") + ''
+                  substituteInPlace "$out/${python.sitePackages}/idapro/__init__.py" \
+                    --replace-fail '        libida = ctypes.CDLL(idalib_path, mode=ctypes.RTLD_GLOBAL)' \
+                    '        ctypes.CDLL("${pkgs.stdenv.cc.cc.lib}/lib/libstdc++.so.6", mode=ctypes.RTLD_GLOBAL)
+                          libida = ctypes.CDLL(idalib_path, mode=ctypes.RTLD_GLOBAL)'
+                '';
+              });
+            })
+          );
 
           # Nexus finds its worker in sysconfig's scripts directory, and idac
           # invokes HCLI with sys.executable. Both need the same interpreter.
@@ -40,7 +51,7 @@
             nativeBuildInputs = [ pkgs.makeWrapper ];
             meta.mainProgram = "idac";
           } ''
-            makeWrapper ${runtime}/bin/python "$out/bin/idac" --add-flags "-P -m idac" --suffix LD_LIBRARY_PATH : "${idaRuntimeLibs}"
+            makeWrapper ${runtime}/bin/python "$out/bin/idac" --add-flags "-P -m idac"
           '';
         });
 
