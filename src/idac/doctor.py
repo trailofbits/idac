@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from packaging.version import InvalidVersion, Version
 
@@ -17,6 +17,28 @@ from .compatibility import (
     runtime_requirements,
 )
 from .nexus import KEEPALIVE_SECONDS, _target_row
+
+if TYPE_CHECKING:
+    from ida_nexus import DatabaseInstance, DiscoveredDatabase
+
+
+CheckStatus = Literal["ok", "warn", "error"]
+
+
+class DoctorCheck(TypedDict):
+    status: CheckStatus
+    component: str
+    name: str
+    summary: str
+    details: dict[str, object]
+
+
+class DoctorReport(TypedDict):
+    healthy: bool
+    status: CheckStatus
+    check_count: int
+    checks: list[DoctorCheck]
+
 
 HCLI_STATUS_COMMAND = (
     sys.executable,
@@ -31,11 +53,11 @@ HCLI_STATUS_COMMAND = (
 
 VersionGetter = Callable[[str], str]
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
-DiscoverDatabases = Callable[[float], Sequence[Any]]
-RemoteProbe = Callable[[Any, float | None], dict[str, Any]]
+DiscoverDatabases = Callable[[float], Sequence["DiscoveredDatabase"]]
+RemoteProbe = Callable[["DatabaseInstance", float | None], dict[str, object]]
 
 
-def _check(status: str, component: str, name: str, summary: str, **details: Any) -> dict[str, Any]:
+def _check(status: CheckStatus, component: str, name: str, summary: str, **details: object) -> DoctorCheck:
     return {
         "status": status,
         "component": component,
@@ -53,7 +75,7 @@ def _first_line(text: str | None) -> str:
     return ""
 
 
-def _local_ida_check() -> dict[str, Any]:
+def _local_ida_check() -> DoctorCheck:
     """Check HCLI's configured installation without loading IDA or opening a database."""
     from hcli.lib.ida import find_current_ida_version
 
@@ -83,7 +105,7 @@ def _run_hcli_status(
     *,
     timeout: float | None,
     runner: CommandRunner,
-) -> dict[str, Any]:
+) -> DoctorCheck:
     expected = runtime_requirements()["ida-nexus"]
     try:
         process = runner(
@@ -132,12 +154,14 @@ def _run_hcli_status(
         )
 
     plugins = payload.get("plugins") if isinstance(payload, dict) else None
+    if not isinstance(plugins, list):
+        plugins = []
     entry = next(
-        (item for item in plugins or () if isinstance(item, dict) and item.get("name") == "ida-nexus"),
+        (item for item in plugins if isinstance(item, dict) and item.get("name") == "ida-nexus"),
         None,
     )
     if (
-        isinstance(entry, dict)
+        entry is not None
         and entry.get("installed") is False
         and process.returncode in {0, 1}
         and not (process.stderr or "").strip()
@@ -152,7 +176,7 @@ def _run_hcli_status(
             installed=None,
             returncode=process.returncode,
         )
-    installed = entry.get("version") if isinstance(entry, dict) and entry.get("installed") is True else None
+    installed = entry.get("version") if entry is not None and entry.get("installed") is True else None
     if process.returncode != 0 or installed is None:
         summary = "ida-hcli could not verify the ida-nexus GUI component"
         if reason := _first_line(process.stderr):
@@ -190,10 +214,10 @@ def _run_hcli_status(
     )
 
 
-def _agent_skill_checks(*, cli_version: str, timeout: float | None, runner: CommandRunner) -> list[dict[str, Any]]:
+def _agent_plugin_checks(*, cli_version: str, timeout: float | None, runner: CommandRunner) -> list[DoctorCheck]:
     """Compare installed agent guidance with the CLI using each client's inventory."""
 
-    checks: list[dict[str, Any]] = []
+    checks: list[DoctorCheck] = []
     for client in ("codex", "claude"):
         if shutil.which(client) is None:
             continue
@@ -214,7 +238,7 @@ def _agent_skill_checks(*, cli_version: str, timeout: float | None, runner: Comm
                     "warn",
                     "agent",
                     client,
-                    f"could not check the installed idac skill in {client}: {exc}",
+                    f"could not check the installed idac plugin in {client}: {exc}",
                     expected=cli_version,
                 )
             )
@@ -229,7 +253,7 @@ def _agent_skill_checks(*, cli_version: str, timeout: float | None, runner: Comm
                 matches = isinstance(installed, str) and Version(installed) == Version(cli_version)
             except InvalidVersion:
                 matches = False
-            summary = f"{client} idac skill version {installed or 'unknown'} "
+            summary = f"{client} idac plugin version {installed or 'unknown'} "
             if matches:
                 summary += f"matches CLI version {cli_version}"
             else:
@@ -254,7 +278,7 @@ def _discover_check(
     *,
     timeout: float,
     discover_databases_fn: DiscoverDatabases,
-) -> tuple[dict[str, Any], list[Any]]:
+) -> tuple[DoctorCheck, list[DiscoveredDatabase]]:
     try:
         discovered = list(discover_databases_fn(timeout))
     except Exception as exc:
@@ -319,7 +343,7 @@ def _discover_check(
     )
 
 
-def _default_remote_probe(instance: Any, timeout: float | None) -> dict[str, Any]:
+def _default_remote_probe(instance: DatabaseInstance, timeout: float | None) -> dict[str, object]:
     from ida_nexus import DatabaseHandle
 
     with DatabaseHandle.attach(instance, keepalive=KEEPALIVE_SECONDS) as handle:
@@ -337,12 +361,12 @@ def _default_remote_probe(instance: Any, timeout: float | None) -> dict[str, Any
 
 
 def _remote_checks(
-    ready: Sequence[Any],
+    ready: Sequence[DiscoveredDatabase],
     *,
     timeout: float | None,
     remote_probe_fn: RemoteProbe,
-) -> list[dict[str, Any]]:
-    checks: list[dict[str, Any]] = []
+) -> list[DoctorCheck]:
+    checks: list[DoctorCheck] = []
     for discovered in ready:
         instance = discovered.instance
         identity = {
@@ -400,7 +424,7 @@ def run_doctor(
     runner: CommandRunner = subprocess.run,
     discover_databases_fn: DiscoverDatabases | None = None,
     remote_probe_fn: RemoteProbe | None = None,
-) -> dict[str, Any]:
+) -> DoctorReport:
     """Inspect the local and remote Nexus stack without changing any installation."""
 
     discovery_timeout = 1.0 if timeout is None else timeout
@@ -420,7 +444,7 @@ def run_doctor(
         ),
         _local_ida_check(),
         _run_hcli_status(timeout=timeout, runner=runner),
-        *_agent_skill_checks(cli_version=version_getter("idac"), timeout=timeout, runner=runner),
+        *_agent_plugin_checks(cli_version=version_getter("idac"), timeout=timeout, runner=runner),
     ]
     if discover_databases_fn is None:
         from ida_nexus import discover_databases
@@ -439,14 +463,10 @@ def run_doctor(
         )
     )
 
-    status_order = {"ok": 0, "warn": 1, "error": 2}
-    overall_status = max(
-        (str(item.get("status", "error")) for item in checks),
-        key=lambda status: status_order.get(status, 99),
-        default="ok",
-    )
+    statuses = {check["status"] for check in checks}
+    overall_status: CheckStatus = "error" if "error" in statuses else "warn" if "warn" in statuses else "ok"
     return {
-        "healthy": overall_status in {"ok", "warn"},
+        "healthy": overall_status != "error",
         "status": overall_status,
         "check_count": len(checks),
         "checks": checks,

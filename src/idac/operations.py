@@ -1,6 +1,8 @@
+from typing import Literal, get_args
+
 # Public client inventory. REMOTE_OPERATIONS mirrors remote_ops.dispatch;
 # list_targets, db_save, and python_exec use public Nexus APIs directly.
-REMOTE_OPERATIONS = (
+RemoteOperation = Literal[
     "database_info",
     "segment_list",
     "function_list",
@@ -55,9 +57,10 @@ REMOTE_OPERATIONS = (
     "enum_member_rename",
     "enum_member_delete",
     "reanalyze",
-)
+]
 
-MUTATING_OPERATIONS = frozenset(
+REMOTE_OPERATIONS: tuple[RemoteOperation, ...] = get_args(RemoteOperation)
+MUTATING_OPERATIONS: frozenset[RemoteOperation] = frozenset(
     {
         "bookmark_add",
         "bookmark_set",
@@ -89,4 +92,4 @@ SUPPORTED_OPERATIONS = (
 )
 
 
-__all__ = ["MUTATING_OPERATIONS", "REMOTE_OPERATIONS", "SUPPORTED_OPERATIONS"]
+__all__ = ["MUTATING_OPERATIONS", "REMOTE_OPERATIONS", "SUPPORTED_OPERATIONS", "RemoteOperation"]

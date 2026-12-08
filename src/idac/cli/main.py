@@ -78,6 +78,8 @@ def main(argv: list[str] | None = None, *, prog: str = "idac") -> int:
     arg_map = vars(args)
     try:
         result = execute_parsed(args)
+        if result.output_emitted:
+            return result.exit_code
         if args.command == "batch":
             if arg_map.get("out") is None:
                 emit_result(result, fmt="json", out_path=None)

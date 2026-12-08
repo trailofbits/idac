@@ -145,22 +145,16 @@ class _FakeRuntime(IdaRuntime):
         scan_lengths: dict[int, int] | None = None,
         input_path: str = "/tmp/tiny",
     ) -> None:
-        super().__init__()
         self._items = {} if items is None else items
         self._segment_ranges = (SegmentRange(name="__TEXT:__cstring", start_ea=0x1000, end_ea=0x2000),)
         self._ida_strlist = _FakeIdaStrlist(self._items)
-        self._mods = {
-            "ida_bytes": _FakeIdaBytes(self._items, scan_lengths=scan_lengths),
-            "ida_ida": SimpleNamespace(
-                inf_get_min_ea=lambda: min(item.start_ea for item in self._segment_ranges),
-                inf_get_max_ea=lambda: max(item.end_ea for item in self._segment_ranges),
-            ),
-            "ida_strlist": self._ida_strlist,
-            "ida_nalt": _FakeIdaNalt(input_path),
-        }
-
-    def mod(self, name: str):
-        return self._mods[name]
+        self.ida_bytes = _FakeIdaBytes(self._items, scan_lengths=scan_lengths)
+        self.ida_ida = SimpleNamespace(
+            inf_get_min_ea=lambda: min(item.start_ea for item in self._segment_ranges),
+            inf_get_max_ea=lambda: max(item.end_ea for item in self._segment_ranges),
+        )
+        self.ida_strlist = self._ida_strlist
+        self.ida_nalt = _FakeIdaNalt(input_path)
 
     @staticmethod
     def resolve_address(identifier: str) -> int:
@@ -306,3 +300,13 @@ def test_op_strings_filters_to_selected_segment_ranges() -> None:
     rows = _op_strings(runtime, {"pattern": "tiny", "ignore_case": True, "segment": "__TEXT"})
 
     assert rows == [{"address": "0x2010", "text": "Tiny token"}]
+
+
+def test_firmware_string_search_reports_a_segment_that_can_be_retried() -> None:
+    runtime = _FakeRuntime(items={0x1010: (0, 7, b"OpenSBI")})
+    runtime._segment_ranges = (SegmentRange(name="_rodata", start_ea=0x1000, end_ea=0x1100),)
+    with pytest.raises(IdaOperationError, match="available segments: _rodata"):
+        _op_strings(runtime, {"pattern": "OpenSBI", "segment": ".rodata"})
+    assert _op_strings(runtime, {"pattern": "OpenSBI", "segment": "_rodata"}) == [
+        {"address": "0x1010", "text": "OpenSBI"}
+    ]

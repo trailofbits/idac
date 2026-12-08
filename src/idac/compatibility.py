@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from importlib import metadata
-from typing import Any
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -23,6 +23,7 @@ result = {
     "ida": idaapi.get_kernel_version(),
     "python": platform.python_version(),
     "idac_host_id": os.environ.get("IDAC_HOST_ID"),
+    "idac_launch_id": os.environ.get("IDAC_LAUNCH_ID"),
 }
 """.strip()
 
@@ -36,7 +37,7 @@ def runtime_requirements() -> dict[str, SpecifierSet]:
     }
 
 
-def compatibility_mismatches(environment: dict[str, Any]) -> list[str]:
+def compatibility_mismatches(environment: Mapping[str, object]) -> list[str]:
     """Describe every way a remote IDA runtime violates idac's supported stack."""
 
     mismatches: list[str] = []

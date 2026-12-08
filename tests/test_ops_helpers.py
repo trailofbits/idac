@@ -28,9 +28,6 @@ class _SuccessfulUndo:
 
 
 class _DummyRuntime:
-    def mod(self, _name: str):
-        return object()
-
     def get_struct_or_union(self, _name: str):
         raise AssertionError("negative offset validation should fail before type lookup")
 
@@ -193,7 +190,10 @@ def test_function_list_demangle_controls_matching_and_rendering() -> None:
     raw_matches = _run_op("function_list", FakeRuntime(), {"pattern": "Foo::bar"})
     demangled_matches = _run_op("function_list", FakeRuntime(), {"pattern": "Foo::bar", "demangle": True})
 
+    raw_named_matches = _run_op("function_list", FakeRuntime(), {"pattern": "__ZN3Foo3barEv"})
+
     assert raw_matches == []
+    assert [(row["name"], row["render_name"]) for row in raw_named_matches] == [("__ZN3Foo3barEv", "__ZN3Foo3barEv")]
     assert [(row["name"], row["render_name"]) for row in demangled_matches] == [("__ZN3Foo3barEv", "Foo::bar()")]
 
 
@@ -260,16 +260,11 @@ def test_database_info_reports_start_ea_separately_from_first_entry() -> None:
             return 0x400000
 
     class FakeRuntime(IdaRuntime):
-        @staticmethod
-        def mod(name: str):
-            modules = {
-                "ida_entry": FakeIdaEntry(),
-                "ida_ida": FakeIdaIda(),
-                "ida_loader": FakeIdaLoader(),
-                "ida_nalt": FakeIdaNalt(),
-                "idaapi": FakeIdaApi(),
-            }
-            return modules[name]
+        ida_entry = FakeIdaEntry()
+        ida_ida = FakeIdaIda()
+        ida_loader = FakeIdaLoader()
+        ida_nalt = FakeIdaNalt()
+        idaapi = FakeIdaApi()
 
     result = _run_op("database_info", FakeRuntime(), {})
 
@@ -354,10 +349,7 @@ def test_comment_preview_restores_state_after_readback_failure() -> None:
             assert identifier in {"main", "0x401000"}
             return 0x401000
 
-        @staticmethod
-        def mod(name: str) -> FakeIdaBytes:
-            assert name == "ida_bytes"
-            return FakeIdaBytes()
+        ida_bytes = FakeIdaBytes()
 
     with pytest.raises(RuntimeError, match="comment readback failed"):
         _run_op("comment_set", FakeRuntime(), {"address": "main", "text": "after"}, preview=True)
@@ -385,9 +377,6 @@ def test_type_show_does_not_suppress_type_errors_from_ida() -> None:
         PRTYPE_MULTI = 0x4
 
     class FakeRuntime(IdaRuntime):
-        def __init__(self) -> None:
-            super().__init__()
-
         @staticmethod
         def get_named_type(name: str) -> BrokenType:
             assert name == "Widget"
@@ -397,10 +386,7 @@ def test_type_show_does_not_suppress_type_errors_from_ida() -> None:
         def classify_tinfo(_tif: object) -> str:
             return "struct"
 
-        @staticmethod
-        def mod(name: str) -> FakeIdaTypeInf:
-            assert name == "ida_typeinf"
-            return FakeIdaTypeInf()
+        ida_typeinf = FakeIdaTypeInf()
 
     with pytest.raises(TypeError, match="broken type printer"):
         _run_op("type_show", FakeRuntime(), {"name": "Widget"})
@@ -411,7 +397,7 @@ def test_type_declare_diagnostics_ignore_braces_inside_comments_and_strings() ->
     typeinf.get_idati.return_value.cc = 0
     typeinf.tinfo_t.return_value.get_named_type.return_value = False
     typeinf.parse_decls.return_value = 1
-    runtime = SimpleNamespace(mod={"ida_typeinf": typeinf}.__getitem__)
+    runtime = SimpleNamespace(ida_typeinf=typeinf)
 
     result = _run_op(
         "type_declare_check",
@@ -439,14 +425,11 @@ def test_type_declare_clang_reports_unavailable_parser() -> None:
             return -1
 
     class FakeRuntime:
-        def mod(self, name: str):
-            if name == "ida_typeinf":
-                return FakeIdaTypeInf()
-            if name == "ida_srclang":
-                return FakeIdaSrclang()
-            if name == "ida_undo":
-                return _SuccessfulUndo()
-            raise AssertionError(name)
+        ida_typeinf = FakeIdaTypeInf()
+
+        ida_srclang = FakeIdaSrclang()
+
+        ida_undo = _SuccessfulUndo()
 
         @staticmethod
         def list_named_types() -> list[dict[str, object]]:
@@ -530,9 +513,7 @@ def test_local_rename_rolls_back_after_readback_failure() -> None:
             assert func_ea == 0x401000
             return "main"
 
-        def mod(self, name: str):
-            assert name == "ida_undo"
-            return self.FakeUndo()
+        ida_undo = FakeUndo()
 
     with pytest.raises(
         IdaOperationError,
@@ -665,10 +646,7 @@ def test_local_update_allows_unnamed_local_selected_by_stable_selector() -> None
         def tinfo_decl(_tif: object, *, multi: bool) -> str:
             return "int"
 
-        @staticmethod
-        def mod(name: str):
-            assert name == "ida_undo"
-            return _SuccessfulUndo()
+        ida_undo = _SuccessfulUndo()
 
     payload = _run_op(
         "local_update",
@@ -687,6 +665,22 @@ def test_local_apply_plan_rejects_unknown_wire_fields() -> None:
             object(),
             {"identifier": "main", "items": [{"index": 3, "type_text": "uint64_t"}]},
         )
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        {},
+        {"index": 0, "local_id": "reg(8)@0x401000"},
+        {"name": "argc", "index": 0},
+        {"name": "argc", "local_id": "reg(8)@0x401000"},
+        {"name": "argc", "index": 0, "local_id": "reg(8)@0x401000"},
+    ],
+    ids=["missing", "index-and-id", "name-and-index", "name-and-id", "all-three"],
+)
+def test_local_apply_plan_requires_one_selector_per_edit(selector) -> None:
+    with pytest.raises(IdaOperationError):
+        _run_op("local_apply_plan", object(), {"identifier": "main", "items": [{**selector, "rename": "count"}]})
 
 
 def test_proto_check_allows_successful_parse_with_heuristic_unknowns() -> None:
@@ -725,10 +719,7 @@ def test_proto_check_allows_successful_parse_with_heuristic_unknowns() -> None:
             assert identifier == "target"
             return 0x401000
 
-        def mod(self, name: str) -> object:
-            if name == "ida_typeinf":
-                return FakeIdaTypeInf()
-            raise AssertionError(name)
+        ida_typeinf = FakeIdaTypeInf()
 
         def find_named_type(self, name: str):
             del name
@@ -779,20 +770,14 @@ def test_proto_set_reports_apply_failure_after_successful_parse() -> None:
             assert identifier == "target"
             return 0x401000
 
-        def mod(self, name: str) -> object:
-            if name == "ida_typeinf":
-                return FakeIdaTypeInf()
-            if name == "ida_name":
+        ida_typeinf = FakeIdaTypeInf()
 
-                class FakeIdaName:
-                    @staticmethod
-                    def get_name(_ea: int) -> str:
-                        return "target"
+        class ida_name:
+            @staticmethod
+            def get_name(_ea: int) -> str:
+                return "target"
 
-                return FakeIdaName()
-            if name == "ida_undo":
-                return _SuccessfulUndo()
-            raise AssertionError(name)
+        ida_undo = _SuccessfulUndo()
 
         def find_named_type(self, name: str):
             return object()
@@ -820,11 +805,10 @@ def test_class_hierarchy_explains_non_class_materialized_type() -> None:
         def classify_tinfo(self, tif: object) -> str:
             return "struct"
 
-        def find_symbols(self, *, pattern: str | None = None, ignore_case: bool = False):
-            assert (pattern, ignore_case) == ("CMessaging", True)
+        def find_symbols(self, *, matches):
             return [
-                {"name": "__ZTV10CMessaging", "is_function": False},
-                {"name": "__ZN10CMessaging17SendInlineMessageEv", "is_function": True},
+                {"name": "__ZTV10CMessaging", "kind": "vtable_symbol"},
+                {"name": "__ZN10CMessaging17SendInlineMessageEv", "kind": "function_symbol"},
             ]
 
     with pytest.raises(IdaOperationError) as excinfo:
@@ -889,32 +873,24 @@ def test_class_vtable_runtime_lookup_uses_requested_alias_when_type_name_missing
         def demangle_name(_name: str) -> None:
             return None
 
-        @staticmethod
-        def mod(name: str):
-            class FakeIdaName:
-                @staticmethod
-                def get_name(_ea: int) -> str:
-                    return ""
+        class ida_name:
+            @staticmethod
+            def get_name(_ea: int) -> str:
+                return ""
 
-            class FakeIdaBytes:
-                @staticmethod
-                def get_flags(_ea: int) -> int:
-                    return 0
+        class ida_bytes:
+            @staticmethod
+            def get_flags(_ea: int) -> int:
+                return 0
 
-                @staticmethod
-                def is_code(_flags: int) -> bool:
-                    return False
+            @staticmethod
+            def is_code(_flags: int) -> bool:
+                return False
 
-            class FakeIdaFuncs:
-                @staticmethod
-                def get_func(_ea: int) -> None:
-                    return None
-
-            return {
-                "ida_bytes": FakeIdaBytes(),
-                "ida_funcs": FakeIdaFuncs(),
-                "ida_name": FakeIdaName(),
-            }[name]
+        class ida_funcs:
+            @staticmethod
+            def get_func(_ea: int) -> None:
+                return None
 
     runtime = FakeRuntime()
 
@@ -954,7 +930,8 @@ def test_type_show_normalizes_unknown_size_to_none() -> None:
 def test_type_deps_uses_local_ordinal_and_dependency_export() -> None:
     fake_type = Mock()
     fake_type.get_ordinal.return_value = 17
-    fake_type.get_til.return_value = None
+    local_til = object()
+    fake_type.get_til.return_value = local_til
 
     class FakeTextSink:
         pass
@@ -966,7 +943,10 @@ def test_type_deps_uses_local_ordinal_and_dependency_export() -> None:
 
         @staticmethod
         def print_decls(sink: object, til: object, ordinals: list[int], flags: int) -> int:
-            del til, ordinals, flags
+            assert til is local_til
+            assert ordinals == [17]
+            assert flags & FakeIdaTypeInf.PDF_INCL_DEPS
+            assert flags & FakeIdaTypeInf.PDF_DEF_FWD
             sink._print("struct Dependency;\nstruct Widget { Dependency *value; };\n")
             return 2
 
@@ -980,10 +960,7 @@ def test_type_deps_uses_local_ordinal_and_dependency_export() -> None:
         def classify_tinfo(_tif: object) -> str:
             return "struct"
 
-        @staticmethod
-        def mod(name: str) -> FakeIdaTypeInf:
-            assert name == "ida_typeinf"
-            return FakeIdaTypeInf()
+        ida_typeinf = FakeIdaTypeInf()
 
     payload = _run_op("type_deps", FakeRuntime(), {"name": "Widget"})
 
@@ -1010,10 +987,7 @@ def test_type_deps_rejects_named_type_without_local_ordinal() -> None:
         def classify_tinfo(_tif: object) -> str:
             return "struct"
 
-        @staticmethod
-        def mod(name: str) -> object:
-            assert name == "ida_typeinf"
-            return object()
+        ida_typeinf = object()
 
     with pytest.raises(IdaOperationError, match="named type has no local ordinal: Widget"):
         _run_op("type_deps", FakeRuntime(), {"name": "Widget"})
@@ -1054,12 +1028,9 @@ def test_enum_member_rename_rolls_back_after_readback_failure() -> None:
                 tif.persisted_name = None
                 return True
 
-        def mod(self, name: str):
-            if name == "ida_typeinf":
-                return FakeIdaTypeInf()
-            if name == "ida_undo":
-                return self.FakeUndo()
-            raise AssertionError(name)
+        ida_typeinf = FakeIdaTypeInf()
+
+        ida_undo = FakeUndo()
 
         def get_named_type(self, name: str, *, kind: str):
             assert (name, kind) == ("Color", "enum")
@@ -1121,12 +1092,15 @@ class _FakeBookmarkRuntime:
                 loc.set_place(_FakeBookmarkPlace(ea))
                 return comment, slot
 
-            @staticmethod
-            def erase(_loc: _FakeBookmarkLocation, slot: int, _ud) -> bool:
-                existed = slot in runtime.bookmarks
-                runtime.bookmarks.pop(slot, None)
-                runtime._newly_written.discard(slot)
-                return existed
+        class FakeUndo:
+            def create_undo_point(self, **kwargs) -> bool:
+                self.saved = runtime.bookmarks.copy()
+                return True
+
+            def perform_undo(self) -> bool:
+                runtime.bookmarks = self.saved
+                runtime._newly_written.clear()
+                return True
 
         class FakeIdaMoves:
             MAX_MARK_SLOT = max_slot
@@ -1157,14 +1131,15 @@ class _FakeBookmarkRuntime:
                 runtime.bookmarks[slot] = (ea, comment)
                 runtime._newly_written.add(slot)
 
-        self._mods = {
-            "ida_idc": FakeIdaIdc(),
-            "ida_kernwin": FakeIdaKernwin(),
-            "ida_moves": FakeIdaMoves(),
-        }
-
-    def mod(self, name: str):
-        return self._mods[name]
+        self.ida_idc = FakeIdaIdc()
+        self.ida_kernwin = FakeIdaKernwin()
+        self.ida_moves = FakeIdaMoves()
+        self.ida_undo = FakeUndo()
+        self.ida_dirtree = SimpleNamespace(
+            dirtree_visitor_t=object,
+            DIRTREE_IDAPLACE_BOOKMARKS=0,
+            get_std_dirtree=lambda _: SimpleNamespace(traverse=lambda visitor: 0),
+        )
 
     @staticmethod
     def resolve_address(identifier: str) -> int:
@@ -1185,10 +1160,11 @@ def test_bookmark_add_reports_full_slot_range() -> None:
         _run_op("bookmark_add", runtime, {"address": "0x401000"})
 
 
-def test_bookmark_add_preview_rollback_removes_slot_after_runner_readback_failure() -> None:
+@pytest.mark.parametrize("preview", [False, True])
+def test_bookmark_add_restores_database_after_readback_failure(preview: bool) -> None:
     runtime = _FakeBookmarkRuntime(max_slot=2, fail_read_after_write=True)
 
     with pytest.raises(RuntimeError, match="bookmark decode failed"):
-        _run_op("bookmark_add", runtime, {"address": "0x401010", "comment": "new"}, preview=True)
+        _run_op("bookmark_add", runtime, {"address": "0x401010", "comment": "new"}, preview=preview)
 
     assert runtime.bookmarks == {}

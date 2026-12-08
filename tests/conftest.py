@@ -128,9 +128,9 @@ def handler_hierarchy_stripped_database(fixtures_dir: Path) -> Path:
 
 @pytest.fixture(scope="session")
 def idac_cmd() -> list[str]:
-    """
-    Run the package through the current interpreter against the local source tree.
-    """
+    """Run the checkout by default, or an installed executable for package verification."""
+    if executable := os.environ.get("IDAC_TEST_EXECUTABLE"):
+        return [executable]
     return [sys.executable, "-m", "idac"]
 
 
@@ -146,25 +146,19 @@ def _shutdown_nexus_workers(env: dict[str, str]) -> None:
     """Stop fixture-owned headless instances through ida-nexus's public API."""
 
     code = """
-from ida_nexus import DatabaseHandle, InstanceState, discover_databases, wait_database_released
+from ida_nexus import DatabaseHandle, InstanceState, discover_databases
+from tests.helpers import shutdown_fixture_worker
 
 for discovered in discover_databases(timeout=1.0):
-    if discovered.state is not InstanceState.READY or discovered.instance.backend != "idalib":
-        continue
-    instance = discovered.instance
-    handle = DatabaseHandle.attach(instance, keepalive=0.0)
-    try:
-        handle.shutdown_database(save=True)
-    finally:
-        handle.close()
-    if not wait_database_released(instance, timeout=20.0):
-        raise TimeoutError(f"Nexus worker did not release {instance.record_id}")
+    if discovered.state is InstanceState.READY and discovered.instance.backend in {"idalib", "idat"}:
+        handle = DatabaseHandle.attach(discovered.instance, keepalive=300.0)
+        shutdown_fixture_worker(handle, save=True, timeout=20.0)
 """
     subprocess.run(
         [sys.executable, "-c", code],
+        cwd=_repo_root(),
         check=True,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.DEVNULL,
         env=env,
         timeout=30,
     )
