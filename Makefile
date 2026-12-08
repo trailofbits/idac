@@ -1,6 +1,6 @@
 TESTS :=
 
-.PHONY: all dev run lint format test test-unit test-integration test-package test-gui fixtures coverage audit doc build check
+.PHONY: all dev run lint format test test-unit test-integration test-package test-gui check-lifecycle fixtures coverage audit doc build check
 
 # If the user selects a specific test pattern to run, set pytest to fail fast
 # and only run tests that match the pattern. Otherwise, run the full suite.
@@ -11,7 +11,7 @@ else
 endif
 
 all:
-	@echo "Run my targets individually!"
+	@echo "make dev | lint | test | test-unit | test-integration | check-lifecycle"
 	@echo "nix develop --command make test-package   Test the built Nix CLI with IDA"
 	@echo "IDAC_NEXUS_GUI_RECORD_ID=... make test-gui   Test an open disposable Nexus GUI database"
 	@echo "IDA_IDAT=... make fixtures   Rebuild the Mach-O ARM64 fixtures on Apple Silicon"
@@ -51,6 +51,9 @@ test-package:
 test-gui:
 	@test -n "$$IDAC_NEXUS_GUI_RECORD_ID" || { echo "Select the exact READY record of a disposable GUI database using idac targets list --json" >&2; exit 1; }
 	IDAC_RUN_NEXUS_GUI_TESTS=1 uv run --locked pytest -q -m nexus_gui_live
+
+check-lifecycle:
+	bash docs/lifecycle/run.sh
 
 fixtures:
 	@test "$$(uname -sm)" = "Darwin arm64" || { echo "Rebuilding the committed fixtures requires Apple Silicon macOS" >&2; exit 1; }

@@ -4,6 +4,8 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+  schedule:
+    - cron: "37 6 * * 1"
 
 permissions: {}
 
@@ -45,7 +47,18 @@ jobs:
           python-version: "3.11"
 
       - name: Test without IDA
+        env:
+          IDAC_EXTENDED_LIFECYCLE_TESTS: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: make test-unit
+
+      - name: Test release tooling
+        run: uv run --locked pytest -q .github/tests
+
+      - name: Install Nix for lifecycle model checking
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+
+      - name: Check lifecycle model
+        run: nix shell --inputs-from . nixpkgs#tlaplus nixpkgs#ripgrep -c make check-lifecycle
 
   test:
     name: Test (IDA ${{ matrix.ida-version }})
@@ -117,3 +130,15 @@ jobs:
         run: |
           uv run --locked ida-nexus worker --probe
           make test-integration
+
+      - name: Install Nix for package verification
+        if: steps.changes.outputs.code == 'true' && matrix.ida-version == '9.5'
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+
+      - name: Test the Nix CLI and development shell
+        if: steps.changes.outputs.code == 'true' && matrix.ida-version == '9.5'
+        run: |
+          nix flake check
+          make test-package
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/idac-nix-venv" nix develop --command \
+            uv run --locked --python 3.12 pytest -q tests/test_cli_numbers.py
