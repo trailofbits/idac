@@ -71,6 +71,8 @@
           # Nexus finds its worker in sysconfig's scripts directory, and idac
           # invokes HCLI with sys.executable. Both need the same interpreter.
           runtime = python.withPackages (_: [ idac ]);
+          # The Nexus worker loads libidalib from a separately installed IDA.
+          idaRuntimeLibs = pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.stdenv.cc.cc.libgcc ];
         in
         {
           default = pkgs.runCommand "idac-${idac.version}" {
@@ -78,7 +80,9 @@
             nativeBuildInputs = [ pkgs.makeWrapper ];
             meta.mainProgram = "idac";
           } ''
-            makeWrapper ${runtime}/bin/python "$out/bin/idac" --add-flags "-P -m idac"
+            makeWrapper ${runtime}/bin/python "$out/bin/idac" \
+              --add-flags "-P -m idac" \
+              --suffix LD_LIBRARY_PATH : "${idaRuntimeLibs}"
           '';
         });
 
