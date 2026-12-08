@@ -270,3 +270,17 @@ def test_open_protects_original_input_path_even_when_the_file_is_missing(tmp_pat
     assert database.read_bytes() == b"database sentinel"
 
 
+def test_batch_lint_protects_components_of_symlinked_database(tmp_path, capsys):
+    binary = tmp_path / "input.bin"
+    binary.touch()
+    database = tmp_path / "relocated.i64"
+    database.touch()
+    Path(f"{binary}.i64").symlink_to(database)
+    component = database.with_suffix(".til")
+    component.write_bytes(b"IDA type library")
+    batch = tmp_path / "commands.idac"
+    batch.write_text("database show\n")
+
+    assert main(["batch", "-c", str(binary), "--lint", str(batch), "--out", str(component)]) == 1
+    assert_output_conflict(capsys.readouterr().err, component, "--out")
+    assert component.read_bytes() == b"IDA type library"

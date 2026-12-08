@@ -23,7 +23,7 @@ lint:
 	uv sync --group lint
 	uv run ruff format --check
 	uv run ruff check
-	uv run ty check src
+	uv run ty check
 
 format:
 	uv sync --group lint

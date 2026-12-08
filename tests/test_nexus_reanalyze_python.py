@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from tests.helpers import (
@@ -7,6 +8,7 @@ from tests.helpers import (
     run_nexus,
     run_nexus_json,
     run_nexus_text,
+    tiny_sum_local,
 )
 
 
@@ -177,7 +179,9 @@ def test_reanalyze_range_restores_function_after_session_item_deletion(
         "0x100000468",
     )
     restored = run_nexus_json(idac_cmd, idac_env, database, "function", "metadata", "main")
-    decompiled = normalize_pseudocode_call_arguments(run_nexus_text(idac_cmd, idac_env, database, "decompile", "main"))
+    decompiled = normalize_pseudocode_call_arguments(
+        run_nexus_text(idac_cmd, idac_env, database, "decompile", "--f5", "main")
+    )
 
     assert deleted == {
         "stdout": "",
@@ -198,4 +202,6 @@ def test_reanalyze_range_restores_function_after_session_item_deletion(
     assert restored["name"] == "main"
     assert restored["prototype"] == ("int __fastcall main(int argc, const char **argv, const char **envp)")
     assert restored["size"] == 80
-    assert 'printf("tiny:%d\\n", v4);' in decompiled
+    listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
+    local_name = tiny_sum_local(listed)["name"]
+    assert re.search(rf'\bprintf\s*\(\s*"tiny:%d\\n"\s*,\s*{re.escape(local_name)}\s*\)\s*;', decompiled)

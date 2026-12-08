@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.helpers import normalize_pseudocode_call_arguments, run_cli, run_cli_json
+from tests.helpers import assert_output_conflict, normalize_pseudocode_call_arguments, run_cli, run_cli_json
 
 
 def _headless_rows_for(rows: object, binary: Path) -> list[dict[str, object]]:
@@ -139,7 +139,7 @@ def test_database_selected_output_preserves_original_binary(
     proc = run_cli(idac_cmd, idac_env, "database", "show", "-c", str(database), "--json", "--out", str(binary))
 
     assert proc.returncode == 1
-    assert "must not overwrite the selected input or database" in proc.stderr
+    assert_output_conflict(proc.stderr, binary, "--out")
     assert binary.read_bytes() == binary_before
     assert database.read_bytes() == database_before
 
@@ -170,7 +170,7 @@ def test_decompilemany_artifacts_preserve_selected_database(
     )
 
     assert proc.returncode == 1, proc.stderr or proc.stdout
-    assert "must not overwrite the selected input or database" in proc.stderr
+    assert_output_conflict(proc.stderr, database, "--out-dir")
     assert database.read_bytes() == database_before
     assert list(out_dir.iterdir()) == [out_dir / artifact]
 
@@ -197,6 +197,6 @@ def test_decompilemany_manifest_preserves_function_input(
     )
 
     assert proc.returncode == 1, proc.stderr or proc.stdout
-    assert "must not overwrite" in proc.stderr
+    assert_output_conflict(proc.stderr, functions, "--out-dir")
     assert functions.read_text(encoding="utf-8") == "main\n"
     assert list(out_dir.iterdir()) == [functions]

@@ -27,26 +27,30 @@ def test_render_database_info_includes_main_start_and_entry_addresses() -> None:
         }
     )
 
-    assert "0x100000100" in rendered
-    assert "0x100000120" in rendered
-    assert "0x100000200" in rendered
+    fields = dict(line.split(": ", 1) for line in rendered.splitlines())
+    assert {key: fields[key] for key in ("main_ea", "start_ea", "entry_ea")} == {
+        "main_ea": "0x100000100",
+        "start_ea": "0x100000120",
+        "entry_ea": "0x100000200",
+    }
 
 
 def test_render_function_list_uses_render_name_when_present() -> None:
-    rendered = render_function_list(
-        [
-            {
-                "address": "0x401000",
-                "name": "__ZN3Foo3barEv",
-                "display_name": "Foo::bar()",
-                "render_name": "Foo::bar()",
-                "section": ".text",
-            }
-        ]
-    )
-
-    assert "Foo::bar()" in rendered
-    assert "__ZN3Foo3barEv" not in rendered
+    raw_name = "__ZN3Foo3barEv"
+    display_name = "Foo::bar()"
+    for name in (raw_name, display_name):
+        rendered = render_function_list(
+            [
+                {
+                    "address": "0x401000",
+                    "name": raw_name,
+                    "display_name": display_name,
+                    "render_name": name,
+                    "section": ".text",
+                }
+            ]
+        )
+        assert rendered.split(maxsplit=2)[-1] == name
 
 
 def test_render_function_show_includes_display_name() -> None:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tests.helpers import run_nexus_json
 
 
@@ -163,15 +165,18 @@ def test_nexus_class_candidates_kind_filter_limits_results(
     assert "__ZTV14Handler_Stream" not in names
 
 
+@pytest.mark.parametrize("import_types", [False, True])
 def test_nexus_class_vtable_runtime_includes_raw_targets(
     idac_cmd: list[str],
     idac_env: dict[str, str],
     copy_database,
     handler_hierarchy_database: Path,
     handler_hierarchy_types: Path,
+    import_types: bool,
 ) -> None:
     database = copy_database(handler_hierarchy_database)
-    _declare_handler_types(idac_cmd, idac_env, database, handler_hierarchy_types)
+    if import_types:
+        _declare_handler_types(idac_cmd, idac_env, database, handler_hierarchy_types)
     payload = run_nexus_json(
         idac_cmd,
         idac_env,

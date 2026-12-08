@@ -668,35 +668,6 @@ def render_python_exec(value: Any) -> str:
     return "ok"
 
 
-def render_workspace_init(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _fallback(value)
-    destination = str(value.get("display_destination") or value.get("destination") or ".")
-    suffix = "" if destination.endswith("/") else "/"
-    lines = [f"Created {destination}{suffix}"]
-    for item in value.get("created") or []:
-        lines.append(f"  {item}")
-    overwritten = value.get("overwritten") or []
-    if overwritten:
-        lines.append("Overwrote:")
-        for item in overwritten:
-            lines.append(f"  {item}")
-    git = value.get("git") or {}
-    if git.get("initialized"):
-        lines.append("Initialized git repository.")
-    else:
-        repo_root = git.get("repo_root")
-        if repo_root not in (None, ""):
-            lines.append(f"Using existing git repository: {repo_root}")
-    next_steps = value.get("next_steps") or []
-    if next_steps:
-        lines.append("")
-        lines.append("Next steps:")
-        for index, step in enumerate(next_steps, start=1):
-            lines.append(f"  {index}. {step}")
-    return "\n".join(lines)
-
-
 TEXT_RENDERERS: dict[str, Callable[[Any], str]] = {
     "doctor": render_doctor,
     "list_targets": render_target_list,
@@ -757,7 +728,6 @@ TEXT_RENDERERS: dict[str, Callable[[Any], str]] = {
     "reanalyze": _fallback,
     "python_exec": render_python_exec,
     "decompile_bulk": render_decompile_bulk,
-    "workspace_init": render_workspace_init,
     "setup_gui": _fallback,
 }
 
@@ -791,6 +761,5 @@ __all__ = [
     "render_type_declare",
     "render_type_show",
     "render_types",
-    "render_workspace_init",
     "render_xrefs",
 ]

@@ -1,96 +1,96 @@
 from __future__ import annotations
 
-import argparse
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
 
-from ..nexus import NexusSession as _NexusSession
-from .context import reject_output_context_aliases, require_timeout_if_needed, resolve_context
+from .. import nexus
+from ..errors import cleanup_on_exit
+from .command import Action, Invocation
+from .context import require_timeout_if_needed, resolve_context
 from .errors import CliUserError
+from .path_resolution import database_paths
+from .result import CommandResult
+
+ChildExecutor = Callable[[Invocation], CommandResult]
 
 
-def reject_unsupported_forwarded_context(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args._uses_context:
+@dataclass(frozen=True)
+class CommandWrapper:
+    """Register a command that parses and executes children with the shared CLI dispatcher."""
+
+    handler: Callable[[Invocation, ChildExecutor], CommandResult]
+
+    def __call__(self, args: Invocation) -> CommandResult:
+        return self.handler(args, execute_parsed)
+
+
+def reject_unsupported_forwarded_context(args: Invocation) -> None:
+    if args.command.nexus:
         return
-    command = f"`{parser.prog}`"
-    if hasattr(args, "context"):
-        raise CliUserError(f"{command} does not accept -c/--context")
-    if hasattr(args, "timeout") and not getattr(args, "_accepts_timeout", False):
-        raise CliUserError(f"{command} does not accept --timeout")
+    if args.selection.context is not None:
+        raise CliUserError(f"`{args.command_path}` does not accept -c/--context")
+    if args.selection.timeout is not None and not any(p.name == "timeout" for p in args.command.params):
+        raise CliUserError(f"`{args.command_path}` does not accept --timeout")
 
 
-def prepare_args(args: argparse.Namespace) -> None:
-    parser = args._selected_parser
-    reject_unsupported_forwarded_context(parser, args)
-    if not args._uses_context and args._accepts_timeout:
-        args.timeout = vars(args).get("timeout", vars(args).get("_default_timeout"))
-    if args._uses_context:
+def prepare_args(args: Invocation) -> None:
+    reject_unsupported_forwarded_context(args)
+    if args.command.nexus:
         require_timeout_if_needed(args)
-        resolved = resolve_context(args)
-        if resolved.locator is not None:
-            args.context = resolved.locator
-            protected_paths = [resolved.locator]
-            if not resolved.locator.lower().endswith(".i64"):
-                protected_paths.append(f"{resolved.locator}.i64")
-            args._protected_context_paths = tuple(protected_paths)
-        if resolved.instance_id is not None:
-            args.instance = resolved.instance_id
-        inherited_paths = getattr(args, "_protected_context_paths", ())
-        if inherited_paths:
-            reject_output_context_aliases(args, inherited_paths)
+        args.selection = resolve_context(args.selection)
+        if args.selection.context is not None:
+            args.protected_context_paths = database_paths(args.selection.context)
+        args.check_file_outputs(args.protected_inputs)
 
 
-def protect_output_context(args: argparse.Namespace, *, discover_only: bool = False) -> None:
+def protect_output_context(args: Invocation, *, discover_only: bool = False) -> None:
     """Validate artifacts against the resolved target before any file is written."""
 
-    session = args._nexus_session
+    session = args.session
     assert session is not None
     if discover_only:
         # Lint and context-free batches must not open a database just to write
         # their journal. Protect known live files without acquiring a lease.
         targets = session.list_targets()
-        instance_id = vars(args).get("instance")
+        instance_id = args.selection.instance
         if instance_id is not None:
             targets = [target for target in targets if target.get("record_id") == instance_id]
     else:
         instance = session.handle.instance
         targets = [{"idb_path": instance.idb_path, "exe_path": instance.exe_path}]
 
-    protected_paths: list[str] = list(getattr(args, "_protected_context_paths", ()))
+    protected_paths = list(args.protected_context_paths)
     for target in targets:
         for key in ("idb_path", "exe_path"):
             value = target.get(key)
             if not isinstance(value, str) or not value:
                 continue
-            protected_paths.append(value)
-            if key == "exe_path" and not value.lower().endswith(".i64"):
-                protected_paths.append(f"{value}.i64")
-    args._protected_context_paths = tuple(dict.fromkeys(protected_paths))
-    reject_output_context_aliases(args, args._protected_context_paths)
+            protected_paths.extend(database_paths(Path(value)))
+    args.protected_context_paths = tuple(dict.fromkeys(protected_paths))
+    args.check_file_outputs(args.protected_inputs)
 
 
-def execute_parsed(args: argparse.Namespace):
-    handler = args.run
-    if handler is None:
-        selected_parser = args._selected_parser
-        selected_parser.print_help()
-        raise SystemExit(2)
+def execute_parsed(args: Invocation) -> CommandResult:
     prepare_args(args)
-    session = getattr(args, "_nexus_session", None)
-    with ExitStack() as session_context:
-        if args._uses_context and session is None:
-            from .. import nexus
-
-            try:
-                session = nexus.NexusSession(
-                    locator=getattr(args, "context", None),
-                    instance_id=getattr(args, "instance", None),
-                    timeout=getattr(args, "timeout", None),
-                )
-            except (TypeError, ValueError) as exc:
-                raise CliUserError(str(exc)) from exc
-            args._nexus_session = session
-            session_context.push(_NexusSession.__exit__.__get__(session))
-        output_requested = any(getattr(args, key, None) is not None for key in ("out", "out_file", "out_dir"))
-        if args._uses_context and output_requested and args.command != "batch":
+    action = args.command.handler
+    execute = action.bind(args) if isinstance(action, Action) else partial(action, args)
+    session_context = nullcontext()
+    if args.command.nexus and args.session is None:
+        try:
+            session = nexus.NexusSession(
+                locator=str(args.selection.context) if args.selection.context is not None else None,
+                instance_id=args.selection.instance,
+                timeout=args.selection.timeout,
+            )
+        except (TypeError, ValueError) as exc:
+            raise CliUserError(str(exc)) from exc
+        args.session = session
+        session_context = cleanup_on_exit(session.close, nexus.SESSION_FINALIZATION_DETAIL)
+    with session_context:
+        output_requested = bool(args.outputs)
+        if args.command.nexus and output_requested and not isinstance(action, CommandWrapper):
             protect_output_context(args)
-        return handler(args)
+        return execute()

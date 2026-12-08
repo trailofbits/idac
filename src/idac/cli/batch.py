@@ -1,82 +1,134 @@
 from __future__ import annotations
 
-import argparse
 import contextlib
 import io
 import json
 import shlex
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
+import click
+
+from ..errors import combine_failures, defer_sigint
 from ..nexus import NexusSessionError
-from ..output import write_output_result
-from .argparse_utils import add_command, add_context_options, bind_root_handler
+from ..output import Artifact, resolve_output_format, write_artifact
+from .command import (
+    Action,
+    Command,
+    Invocation,
+    OutputOption,
+    parse_command,
+    read_input_text,
+)
 from .context import merge_parent_context, require_timeout_if_needed
-from .errors import CliUserError
-from .execute import execute_parsed, protect_output_context, reject_unsupported_forwarded_context
-from .path_resolution import reject_output_aliases, resolve_relative_paths
-from .preview import normalize_wrapped_command_tokens
+from .errors import CliUserError, error_diagnostic
+from .execute import ChildExecutor, CommandWrapper, protect_output_context, reject_unsupported_forwarded_context
+from .path_resolution import reject_output_aliases
+from .preview import validate_preview_child
 from .renderers import TEXT_RENDERERS
 from .result import CommandResult
-from .serialize import emit_result, json_or_jsonl_from_path
+from .serialize import emit_result
 
 _LOCAL_SELECTOR_OPERATIONS = frozenset({"local_rename", "local_retype", "local_update"})
 _LOCAL_LAYOUT_INVALIDATORS = frozenset({"proto_set", "reanalyze", "type_declare"})
 
 
-class BatchParseError(RuntimeError):
-    def __init__(self, message: str, *, exit_code: int) -> None:
-        super().__init__(message)
-        self.exit_code = exit_code
-
-
-@dataclass
+@dataclass(frozen=True)
 class PreparedBatchLine:
     line_number: int
     command: str
-    parsed: argparse.Namespace | BatchParseError | CliUserError
-    wrapped: argparse.Namespace | BatchParseError | None = None
+    parsed: Invocation
+
+    def record(
+        self,
+        *,
+        exit_code: int,
+        interrupted: bool = False,
+        stderr: str | None = None,
+        result: object = None,
+        started: float | None = None,
+        artifacts: list[Artifact] | None = None,
+    ) -> BatchRow:
+        payload: BatchRow = {
+            "line": self.line_number,
+            "command": self.command,
+            "status": "interrupted" if interrupted else "failed" if exit_code else "ok",
+            "exit_code": exit_code,
+            "timing_ms": round((time.perf_counter() - started) * 1000, 3) if started is not None else 0.0,
+            "artifacts": list(artifacts or []),
+        }
+        if stderr:
+            payload["stderr"] = stderr
+        if result is not None:
+            payload["result"] = result
+        return payload
 
 
-def _line_record(
-    *,
-    line: int,
-    command: str,
-    status: str,
-    exit_code: int,
-    stderr: str | None = None,
-    result: Any = None,
-    timing_ms: float,
-    artifacts: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "line": line,
-        "command": command,
-        "status": status,
-        "exit_code": exit_code,
-        "timing_ms": round(timing_ms, 3),
-        "artifacts": list(artifacts or []),
-    }
-    if stderr:
-        payload["stderr"] = stderr
-    if result is not None:
-        payload["result"] = result
-    return payload
+class BatchRow(TypedDict):
+    line: int
+    command: str
+    status: Literal["ok", "failed", "interrupted"]
+    exit_code: int
+    timing_ms: float
+    artifacts: list[Artifact]
+    stderr: NotRequired[str]
+    result: NotRequired[object]
 
 
-def _serialize_child_if_needed(result, args) -> list[dict[str, Any]]:
-    artifacts = list(result.artifacts)
-    arg_map = vars(args)
-    out_path = arg_map.get("out")
-    if out_path is None:
-        return artifacts
-    artifacts.extend(emit_result(result, fmt=arg_map.get("format", "text"), out_path=out_path))
-    return artifacts
+class LintIssue(TypedDict):
+    line: int
+    command: str
+    message: str
 
 
-def _fallback_child_failure(value: Any) -> str | None:
+BatchStage = Literal[
+    "batch_initialization",
+    "batch_execution",
+    "child_output",
+    "batch_checkpoint",
+    "database_save_or_session_close",
+    "batch_output",
+]
+
+
+class BatchFailure(NamedTuple):
+    stage: BatchStage
+    error: BaseException
+
+
+class BatchStatus(TypedDict):
+    status: Literal["ok", "pending"]
+
+
+class FailedFinalization(TypedDict):
+    status: Literal["failed", "interrupted"]
+    stage: BatchStage
+    error_kind: str
+    error: str
+    persistence: NotRequired[Literal["unconfirmed"]]
+    notes: NotRequired[list[str]]
+    exception_type: NotRequired[str]
+    session_finalization: NotRequired[BatchStatus | FailedFinalization]
+    output_finalization: NotRequired[FailedFinalization]
+    checkpoint_finalization: NotRequired[FailedFinalization]
+
+
+class BatchReport(TypedDict):
+    ok: bool
+    batch_file: str
+    commands_total: int
+    commands_succeeded: int
+    commands_failed: int
+    finalization: BatchStatus | FailedFinalization
+    results: list[BatchRow]
+
+
+def _fallback_child_failure(value: object) -> str:
     if isinstance(value, str):
         return value
     try:
@@ -97,79 +149,43 @@ def _render_child_failure(result: CommandResult) -> str | None:
             if rendered_text:
                 return rendered_text
         except Exception as exc:
-            fallback_text = (_fallback_child_failure(result.value) or "").strip()
+            fallback_text = _fallback_child_failure(result.value).strip()
             failure_prefix = f"(renderer failure while formatting {result.render_op}: {exc.__class__.__name__}: {exc})"
             return failure_prefix if not fallback_text else f"{failure_prefix}\n{fallback_text}"
-    fallback_text = (_fallback_child_failure(result.value) or "").strip()
+    fallback_text = _fallback_child_failure(result.value).strip()
     return fallback_text or None
 
 
-def _parse_batch_args(root_parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
-    stdout_buffer = io.StringIO()
-    stderr_buffer = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
-            return root_parser.parse_args(argv)
-    except SystemExit as exc:
-        output = (stdout_buffer.getvalue(), stderr_buffer.getvalue())
-        message = "\n".join(part.strip() for part in output if part.strip()) or "parse failed"
-        exit_code = int(exc.code) if isinstance(exc.code, int) else 1
-        raise BatchParseError(message, exit_code=exit_code) from exc
-
-
-def _reject_handlerless_command(parsed: argparse.Namespace) -> None:
-    if getattr(parsed, "run", None) is not None:
-        return
-    selected_parser = parsed._selected_parser
-    message = selected_parser.format_help().strip() or "missing subcommand"
-    raise BatchParseError(message, exit_code=2)
-
-
-def _execute_batch_args(parsed: argparse.Namespace) -> CommandResult:
-    stdout_buffer = io.StringIO()
-    stderr_buffer = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
-            return execute_parsed(parsed)
-    except SystemExit as exc:
-        output = (stdout_buffer.getvalue(), stderr_buffer.getvalue())
-        message = "\n".join(part.strip() for part in output if part.strip()) or "command exited"
-        exit_code = int(exc.code) if isinstance(exc.code, int) else 1
-        raise BatchParseError(message, exit_code=exit_code) from exc
-
-
-def _prepare_batch_lines(root_parser: argparse.ArgumentParser, batch_path: Path) -> list[PreparedBatchLine]:
+def _prepare_batch_lines(root: click.Group, batch_path: Path, *, lint: bool) -> list[PreparedBatchLine]:
+    base_dir = batch_path.parent.resolve()
     prepared: list[PreparedBatchLine] = []
-    for line_number, raw_line in enumerate(batch_path.read_text(encoding="utf-8").splitlines(), start=1):
+    errors: list[str] = []
+    for line_number, raw_line in enumerate(read_input_text(batch_path, require_regular=lint).splitlines(), start=1):
         command = raw_line.strip()
         if not command or command.startswith("#"):
             continue
         try:
             argv = shlex.split(command, comments=True, posix=True)
-        except ValueError as exc:
-            prepared.append(PreparedBatchLine(line_number, command, BatchParseError(str(exc), exit_code=2)))
+            if argv[:1] == ["idac"]:
+                argv = argv[1:]
+            if not argv:
+                raise CliUserError("empty command")
+            # Eager help and version callbacks write to stdout before exiting.
+            with contextlib.redirect_stdout(io.StringIO()):
+                parsed = parse_command(root, argv, base_dir=base_dir)
+        except click.exceptions.Exit:
+            message = "batch lines must execute a command; run help and version options directly"
+        except click.ClickException as exc:
+            message = exc.format_message()
+        except (ValueError, CliUserError) as exc:
+            message = str(exc)
+        else:
+            prepared.append(PreparedBatchLine(line_number, command, parsed))
             continue
-        if argv[:1] == ["idac"]:
-            argv = argv[1:]
-        if not argv:
-            prepared.append(PreparedBatchLine(line_number, command, CliUserError("empty command")))
-            continue
-        try:
-            parsed = _parse_batch_args(root_parser, argv)
-        except BatchParseError as exc:
-            prepared.append(PreparedBatchLine(line_number, command, exc))
-            continue
-
-        line = PreparedBatchLine(line_number, command, parsed)
-        if vars(parsed).get("command") == "preview":
-            wrapped_tokens = normalize_wrapped_command_tokens(vars(parsed).get("command_tokens"))
-            if wrapped_tokens:
-                try:
-                    line.wrapped = _parse_batch_args(root_parser, wrapped_tokens)
-                    parsed._wrapped_args = line.wrapped
-                except BatchParseError as exc:
-                    line.wrapped = exc
-        prepared.append(line)
+        errors.append(f"batch line {line_number}: {message}")
+    if errors:
+        # An unparsed command has no complete inventory of the files it might consume.
+        raise CliUserError("\n".join(errors))
     return prepared
 
 
@@ -181,9 +197,7 @@ def _reject_mutating_batch_without_out(
     if out_path is not None:
         return
     for line in command_lines:
-        if not isinstance(line.parsed, argparse.Namespace):
-            continue
-        if bool(vars(line.parsed).get("_mutating_command", False)):
+        if line.parsed.command.mutating:
             raise CliUserError(
                 "mutating batch commands require `--out <path.json|path.jsonl>` so the ordered "
                 f"result log is preserved before changes run; first mutating line is "
@@ -191,89 +205,55 @@ def _reject_mutating_batch_without_out(
             )
 
 
-def _prepare_batch_command(line: PreparedBatchLine, parent_args: argparse.Namespace) -> argparse.Namespace:
-    if isinstance(line.parsed, BatchParseError | CliUserError):
-        raise line.parsed
+def _prepare_batch_command(line: PreparedBatchLine, parent_args: Invocation) -> Invocation:
     parsed = line.parsed
-    parsed_map = vars(parsed)
-    if not parsed_map.get("allow_batch", False):
+    if not parsed.command.allow_batch:
         raise CliUserError("command is not available in batch mode")
-    _reject_handlerless_command(parsed)
-    if bool(parsed_map.get("_mutating_command", False)) and parsed_map.get("out") is not None:
+    if parsed.command.mutating and parsed.out is not None:
         raise CliUserError(
             "mutating batch child commands cannot set --out; use the batch wrapper --out for mutation logging"
         )
-    if parsed_map.get("command") == "preview":
-        if isinstance(line.wrapped, BatchParseError):
-            raise line.wrapped
-        wrapped_map = vars(line.wrapped) if isinstance(line.wrapped, argparse.Namespace) else {}
-        if bool(wrapped_map.get("_mutating_command", False)) and wrapped_map.get("out") is not None:
-            raise CliUserError(
-                "mutating commands wrapped by batch preview cannot set --out; "
-                "put --out on preview before the wrapped command"
-            )
+    wrapped = parsed.wrapped
+    if wrapped is not None and wrapped.command.mutating and wrapped.out is not None:
+        raise CliUserError(
+            "mutating commands wrapped by batch preview cannot set --out; "
+            "put --out on preview before the wrapped command"
+        )
     merge_parent_context(parsed, parent_args)
 
-    batch_path = Path(parent_args.batch_file)
-    resolve_relative_paths(parsed, base_dir=batch_path.parent.resolve(strict=False))
-    context_value = parsed_map.get("context")
-    parsed._protected_batch_paths = (
-        *parent_args._protected_batch_paths,
+    parsed.protected_batch_paths = (
+        *parent_args.protected_batch_paths,
         ("batch wrapper output", parent_args.out),
+        *(("selected input or database", path) for path in parent_args.protected_context_paths),
+        ("Nexus context", parsed.selection.context),
     )
-    protected_outputs = [
-        *parsed._protected_batch_paths,
-        ("Nexus context", Path(context_value) if context_value is not None else None),
-        *getattr(parent_args, "_protected_output_paths", ()),
-    ]
-    parsed._protected_output_paths = tuple(protected_outputs)
-    for output_key in ("out", "out_file"):
-        child_output = parsed_map.get(output_key)
-        if child_output is not None:
-            reject_output_aliases(
-                Path(child_output),
-                protected_outputs,
-                option_label=f"child --{output_key.replace('_', '-')}",
-            )
+    parsed.check_file_outputs(parsed.protected_batch_paths, prefix="child ")
     return parsed
 
 
-def _batch_input_paths(
-    command_lines: list[PreparedBatchLine],
-    *,
-    batch_dir: Path,
-) -> list[tuple[str, Path | None]]:
+def _batch_input_paths(command_lines: list[PreparedBatchLine]) -> list[tuple[str, Path]]:
     """Collect child input files before the wrapper journal can overwrite them."""
 
-    protected: list[tuple[str, Path | None]] = []
+    protected: list[tuple[str, Path]] = []
     for line in command_lines:
-        if not isinstance(line.parsed, argparse.Namespace):
-            continue
-        parsed_commands = [line.parsed]
-        if isinstance(line.wrapped, argparse.Namespace):
-            parsed_commands.append(line.wrapped)
-        for command_args in parsed_commands:
-            resolve_relative_paths(command_args, base_dir=batch_dir)
-            for key in command_args._input_path_attrs:
-                value = getattr(command_args, key, None)
-                if isinstance(value, Path):
-                    protected.append((f"line {line.line_number} --{key.replace('_', '-')} input", value))
+        for command_args in (line.parsed, line.parsed.wrapped):
+            if command_args is not None:
+                protected.extend(
+                    (f"line {line.line_number} {name} input", path)
+                    for name, path in command_args.inputs(include_database_files=True)
+                )
     return protected
 
 
-def _lint_missing_input_paths(parsed: argparse.Namespace) -> list[str]:
-    missing: list[str] = []
-    for key in parsed._input_path_attrs:
-        value = getattr(parsed, key, None)
-        if isinstance(value, Path) and not value.exists():
-            missing.append(f"{key} path does not exist: {value}")
-    return missing
-
-
-def _lint_local_selector_warning(parsed: argparse.Namespace, *, after_type_or_reanalysis: bool) -> str | None:
-    parsed_map = vars(parsed)
-    binding = parsed_map.get("_operation_binding")
-    if getattr(binding, "operation", None) not in _LOCAL_SELECTOR_OPERATIONS:
+def _lint_readback_warning(parsed: Invocation, *, after_type_or_reanalysis: bool) -> str | None:
+    parsed_map = parsed.params
+    if (
+        after_type_or_reanalysis
+        and parsed.command.name in {"decompile", "decompilemany"}
+        and not parsed_map["no_cache"]
+    ):
+        return "cached pseudocode may predate earlier type or analysis changes; use --f5 for fresh readback"
+    if parsed.command.operation not in _LOCAL_SELECTOR_OPERATIONS:
         return None
     if parsed_map.get("local_id") or parsed_map.get("index") is not None:
         return None
@@ -287,123 +267,50 @@ def _lint_local_selector_warning(parsed: argparse.Namespace, *, after_type_or_re
     return "name-only local selector; prefer --local-id or --index for batch updates"
 
 
-def _lint_command_local_errors(parsed: argparse.Namespace) -> list[str]:
-    try:
-        binding = getattr(parsed, "_operation_binding", None)
-        build_request = getattr(binding, "build_request", None)
-        if build_request is not None:
-            build_request(parsed)
-        validator = parsed._request_validator
-        if validator is not None:
-            validator(parsed)
-    except CliUserError as exc:
-        return [str(exc) or exc.__class__.__name__]
-    return []
-
-
-def _lint_preview_wrapped_command(
-    *,
-    line: PreparedBatchLine,
-    batch_dir: Path,
-) -> tuple[argparse.Namespace, list[str]]:
-    if isinstance(line.wrapped, BatchParseError):
-        raise line.wrapped
-    if not isinstance(line.wrapped, argparse.Namespace):
-        raise CliUserError("preview requires a command to wrap")
-
-    assert isinstance(line.parsed, argparse.Namespace)
-    wrapped = line.wrapped
-    wrapped_map = vars(wrapped)
-    if not wrapped_map.get("allow_preview", False):
-        raise CliUserError("command is not available in preview mode")
-    _reject_handlerless_command(wrapped)
-
-    merge_parent_context(wrapped, line.parsed)
-    reject_unsupported_forwarded_context(wrapped._selected_parser, wrapped)
-    require_timeout_if_needed(wrapped)
-    resolve_relative_paths(wrapped, base_dir=batch_dir)
-    line_errors = _lint_missing_input_paths(wrapped)
-    if not line_errors:
-        line_errors.extend(_lint_command_local_errors(wrapped))
-    return wrapped, line_errors
-
-
 def _lint_batch(
     *,
     command_lines: list[PreparedBatchLine],
     batch_path: Path,
-    out_path: Path | None,
-    parent_args: argparse.Namespace,
-) -> dict[str, Any]:
-    rows: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
-    batch_dir = batch_path.parent.resolve(strict=False)
+    parent_args: Invocation,
+) -> CommandResult:
+    rows: list[BatchRow] = []
+    errors: list[LintIssue] = []
+    warnings: list[LintIssue] = []
     after_type_or_reanalysis = False
+    read_text = partial(read_input_text, require_regular=True)
     for line in command_lines:
-        line_number = line.line_number
-        stripped = line.command
         try:
             parsed = _prepare_batch_command(line, parent_args)
-            parsed_map = vars(parsed)
-            reject_unsupported_forwarded_context(parsed._selected_parser, parsed)
-            if parsed_map.get("command") == "preview":
-                lint_target, line_errors = _lint_preview_wrapped_command(
-                    line=line,
-                    batch_dir=batch_dir,
-                )
-            else:
-                lint_target = parsed
-                require_timeout_if_needed(parsed)
-                line_errors = _lint_missing_input_paths(parsed)
-                if bool(parsed_map.get("_mutating_command", False)) and out_path is None:
-                    line_errors.append("mutating batch command requires wrapper --out")
-                if not line_errors:
-                    line_errors.extend(_lint_command_local_errors(parsed))
-            warning = _lint_local_selector_warning(lint_target, after_type_or_reanalysis=after_type_or_reanalysis)
+            target = parsed
+            if (wrapped := parsed.wrapped) is not None:
+                validate_preview_child(wrapped)
+                merge_parent_context(wrapped, parsed)
+                target = wrapped
+            reject_unsupported_forwarded_context(target)
+            require_timeout_if_needed(target)
+            line_errors = [f"{name} path does not exist: {path}" for name, path in target.inputs() if not path.exists()]
+            if parsed.command.mutating and parent_args.out is None:
+                line_errors.append("mutating batch command requires wrapper --out")
+            warning = _lint_readback_warning(target, after_type_or_reanalysis=after_type_or_reanalysis)
             if warning is not None:
-                warnings.append({"line": line_number, "command": stripped, "message": warning})
-            binding = parsed_map.get("_operation_binding")
-            if getattr(binding, "operation", None) in _LOCAL_LAYOUT_INVALIDATORS:
+                warnings.append({"line": line.line_number, "command": line.command, "message": warning})
+            if parsed.command.operation in _LOCAL_LAYOUT_INVALIDATORS:
                 after_type_or_reanalysis = True
-            if line_errors:
-                for message in line_errors:
-                    errors.append({"line": line_number, "command": stripped, "message": message})
-                rows.append(
-                    _line_record(
-                        line=line_number,
-                        command=stripped,
-                        status="failed",
-                        exit_code=1,
-                        stderr="; ".join(line_errors),
-                        timing_ms=0.0,
-                    )
-                )
-                continue
-            rows.append(
-                _line_record(
-                    line=line_number,
-                    command=stripped,
-                    status="ok",
-                    exit_code=0,
-                    result={"lint": "ok"},
-                    timing_ms=0.0,
-                )
+            action = target.command.handler
+            if not line_errors and isinstance(action, Action):
+                action.prepare(replace(target, read_text=read_text))
+        except CliUserError as exc:
+            line_errors = [str(exc) or type(exc).__name__]
+        for message in line_errors:
+            errors.append({"line": line.line_number, "command": line.command, "message": message})
+        rows.append(
+            line.record(
+                exit_code=1 if line_errors else 0,
+                stderr="; ".join(line_errors),
+                result=None if line_errors else {"lint": "ok"},
             )
-        except (BatchParseError, CliUserError) as exc:
-            message = str(exc) or exc.__class__.__name__
-            errors.append({"line": line_number, "command": stripped, "message": message})
-            rows.append(
-                _line_record(
-                    line=line_number,
-                    command=stripped,
-                    status="failed",
-                    exit_code=int(getattr(exc, "exit_code", 1)),
-                    stderr=message,
-                    timing_ms=0.0,
-                )
-            )
-    return {
+        )
+    payload = {
         "ok": not errors,
         "mode": "lint",
         "batch_file": str(batch_path),
@@ -416,408 +323,334 @@ def _lint_batch(
         "results": rows,
     }
 
+    artifacts: list[Artifact] = []
+    if parent_args.out is not None:
+        fmt = resolve_output_format("json", parent_args.out)
+        artifacts.append(write_artifact(rows if fmt == "jsonl" else payload, path=parent_args.out, fmt=fmt))
+    return CommandResult(
+        render_op="batch",
+        value=payload,
+        exit_code=1 if errors else 0,
+        artifacts=artifacts,
+        stderr_lines=[
+            line
+            for issue in errors
+            for line in (f"batch line {issue['line']}: {issue['command']}", f"  {issue['message']}")
+        ],
+    )
 
-def failure_lines(payload: Any) -> list[str]:
-    if not isinstance(payload, dict):
-        return []
-    lint_errors = payload.get("errors")
-    if isinstance(lint_errors, list) and lint_errors:
-        lines: list[str] = []
-        for item in lint_errors:
-            if not isinstance(item, dict):
-                continue
-            lines.append(f"batch line {item.get('line', '?')}: {item.get('command', '<unknown>')}")
-            lines.append(f"  {item.get('message', 'lint failed')}")
-        return lines
+
+def _failure_lines(payload: BatchReport) -> list[str]:
     lines: list[str] = []
-    finalization = payload.get("finalization")
-    if isinstance(finalization, dict) and finalization.get("status") in {"failed", "interrupted"}:
-        message = str(finalization.get("error") or "database persistence or session close failed").strip()
-        if finalization.get("status") == "interrupted":
-            lines.append(f"batch interrupted: {message}")
-        else:
-            lines.append(f"batch finalization failed: {message}")
-        notes = finalization.get("notes")
-        if isinstance(notes, list):
-            lines.extend(f"batch finalization detail: {note}" for note in notes if str(note).strip())
+    finalization = payload["finalization"]
+    if finalization["status"] == "failed" or finalization["status"] == "interrupted":
+        prefix = "batch interrupted" if finalization["status"] == "interrupted" else "batch finalization failed"
+        lines.append(f"{prefix}: {finalization['error'].strip()}")
+        lines.extend(
+            f"batch finalization detail: {note}" for note in finalization.get("notes", []) if str(note).strip()
+        )
 
-        for key, fallback, failure_prefix, detail_prefix in (
-            (
-                "session_finalization",
-                "database persistence or session close failed",
-                "batch session finalization also failed",
-                "batch session finalization detail",
-            ),
-            (
-                "output_finalization",
-                "writing the terminal batch result failed",
-                "writing the terminal batch result also failed",
-                None,
-            ),
-            (
-                "checkpoint_finalization",
-                "writing a batch checkpoint failed",
-                "writing the batch checkpoint also failed",
-                None,
-            ),
-        ):
-            detail = finalization.get(key)
-            if not isinstance(detail, dict) or detail.get("status") != "failed":
-                continue
-            message = str(detail.get("error") or fallback).strip()
-            lines.append(f"{failure_prefix}: {message}")
-            notes = detail.get("notes")
-            if detail_prefix is not None and isinstance(notes, list):
-                lines.extend(f"{detail_prefix}: {note}" for note in notes if str(note).strip())
+        session = finalization.get("session_finalization")
+        if session is not None and (session["status"] == "failed" or session["status"] == "interrupted"):
+            lines.append(f"batch session finalization also failed: {session['error'].strip()}")
+            lines.extend(
+                f"batch session finalization detail: {note}" for note in session.get("notes", []) if str(note).strip()
+            )
+        if output := finalization.get("output_finalization"):
+            lines.append(f"writing the terminal batch result also failed: {output['error'].strip()}")
+        if checkpoint := finalization.get("checkpoint_finalization"):
+            lines.append(f"writing the batch checkpoint also failed: {checkpoint['error'].strip()}")
 
-    rows = payload.get("results")
-    if not isinstance(rows, list):
-        return lines
-    for row in rows:
-        if not isinstance(row, dict) or row.get("exit_code") == 0:
-            continue
-        lines.append(f"batch line {row.get('line', '?')}: {row.get('command', '<unknown>')}")
-        message = str(row.get("stderr") or "").strip()
-        if not message:
-            message = "step failed"
-        for item in message.splitlines():
-            lines.append(f"  {item}")
+    for row in payload["results"]:
+        if row["exit_code"] != 0:
+            lines.append(f"batch line {row['line']}: {row['command']}")
+            message = row.get("stderr", "").strip() or "step failed"
+            lines.extend(f"  {item}" for item in message.splitlines())
     return lines
 
 
-def _batch_payload(
-    rows: list[dict[str, Any]],
-    *,
-    batch_path: Path,
-    finalization: dict[str, Any],
-) -> dict[str, Any]:
-    commands_ok = all(row["exit_code"] == 0 for row in rows)
-    return {
-        "ok": commands_ok and finalization.get("status") == "ok",
-        "batch_file": str(batch_path),
-        "commands_total": len(rows),
-        "commands_succeeded": sum(1 for row in rows if row["exit_code"] == 0),
-        "commands_failed": sum(1 for row in rows if row["exit_code"] != 0),
-        "finalization": finalization,
-        "results": rows,
-    }
-
-
-def _write_batch_payload(
-    payload: dict[str, Any],
-    *,
-    out_path: Path | None,
-) -> list[dict[str, Any]]:
-    if out_path is None:
-        return []
-    fmt = json_or_jsonl_from_path(out_path)
-    if fmt == "jsonl":
-        value = list(payload["results"])
-        value.append(
-            {
-                "record_type": "batch_finalization",
-                **payload["finalization"],
-                "ok": payload["ok"],
-            }
-        )
+def _failure_record(failure: BatchFailure) -> FailedFinalization:
+    stage, error = failure
+    keyboard_interrupt = isinstance(error, KeyboardInterrupt)
+    if keyboard_interrupt:
+        kind = "keyboard_interrupt"
+    elif isinstance(error, NexusSessionError):
+        kind = error.kind
+    elif stage == "batch_output" and isinstance(error, Exception):
+        kind = "output_write_failed"
     else:
-        value = payload
-    output = write_output_result(value, fmt=fmt, out_path=Path(out_path), stem="batch")
-    return [] if output.artifact is None else [output.artifact]
+        kind = type(error).__name__
+    finalization: FailedFinalization = {
+        "status": "failed" if isinstance(error, Exception) else "interrupted",
+        "stage": stage,
+        "error_kind": kind,
+        "error": str(error).strip() or ("interrupted by user" if keyboard_interrupt else kind),
+    }
+    if notes := getattr(error, "__notes__", None):
+        finalization["notes"] = list(notes)
+    if stage == "database_save_or_session_close":
+        finalization["persistence"] = "unconfirmed"
+    if stage == "batch_output" and isinstance(error, Exception):
+        finalization["exception_type"] = type(error).__name__
+        finalization["error"] = error_diagnostic(error)
+    return finalization
 
 
-def run(args: argparse.Namespace, *, root_parser: argparse.ArgumentParser) -> CommandResult:
-    rows: list[dict[str, Any]] = []
-    batch_path = Path(args.batch_file)
-    batch_dir = batch_path.parent.resolve(strict=False)
-    command_lines = _prepare_batch_lines(root_parser, batch_path)
-    context_value = vars(args).get("context")
-    input_paths = _batch_input_paths(command_lines, batch_dir=batch_dir)
+@dataclass
+class BatchFinalization:
+    """Select the terminal outcome before publishing or propagating it."""
+
+    primary: BatchFailure | None = None
+    failures: list[BatchFailure] = field(default_factory=list)
+    publication_notes: list[str] = field(default_factory=list)
+
+    def record(self, stage: BatchStage, error: BaseException) -> None:
+        failure = BatchFailure(stage, error)
+        if failure in self.failures:
+            return
+        self.failures.append(failure)
+        if self.primary is None or (
+            self.primary.error is not error and combine_failures(self.primary.error, error, stage) is error
+        ):
+            self.primary = failure
+
+    def report(self) -> BatchStatus | FailedFinalization:
+        if self.primary is None:
+            return {"status": "ok"}
+        result = _failure_record(self.primary)
+        if self.primary.stage != "database_save_or_session_close":
+            result["session_finalization"] = {"status": "ok"}
+        for failure in self.failures:
+            if failure is self.primary:
+                continue
+            if failure.stage == "database_save_or_session_close":
+                result["persistence"] = "unconfirmed"
+                result["session_finalization"] = _failure_record(failure)
+            elif failure.stage == "batch_checkpoint":
+                result["checkpoint_finalization"] = _failure_record(failure)
+            elif failure.stage == "batch_output":
+                result.setdefault("output_finalization", _failure_record(failure))
+        if self.publication_notes:
+            result["notes"] = [*result.get("notes", ()), *self.publication_notes]
+        return result
+
+
+@dataclass
+class BatchJournal:
+    source: Path
+    output: Path | None
+    rows: list[BatchRow] = field(default_factory=list)
+
+    def report(self, finalization: BatchStatus | FailedFinalization) -> BatchReport:
+        succeeded = sum(row["exit_code"] == 0 for row in self.rows)
+        return {
+            "ok": succeeded == len(self.rows) and finalization["status"] == "ok",
+            "batch_file": str(self.source),
+            "commands_total": len(self.rows),
+            "commands_succeeded": succeeded,
+            "commands_failed": len(self.rows) - succeeded,
+            "finalization": finalization,
+            "results": self.rows,
+        }
+
+    def write(self, payload: BatchReport | None = None) -> list[Artifact]:
+        """Publish a pending checkpoint or the supplied final report."""
+        if self.output is None:
+            return []
+        if payload is None:
+            payload = self.report({"status": "pending"})
+        fmt = resolve_output_format("json", self.output)
+        value = (
+            [*payload["results"], {"record_type": "batch_finalization", **payload["finalization"], "ok": payload["ok"]}]
+            if fmt == "jsonl"
+            else payload
+        )
+        return [write_artifact(value, path=self.output, fmt=fmt)]
+
+
+def run(
+    args: Invocation,
+    execute_child: ChildExecutor,
+    *,
+    root: click.Group,
+) -> CommandResult:
+    batch_path = Path(args.params["batch_file"])
+    command_lines = _prepare_batch_lines(root, batch_path, lint=args.params["lint"])
+    input_paths = _batch_input_paths(command_lines)
     # Missing inputs may be produced by an earlier child command in this batch.
-    args._protected_output_paths = tuple(
-        (label, path) for label, path in input_paths if path is not None and path.exists()
-    )
-    args._protected_batch_paths = (
+    args.protected_batch_paths = (
         ("batch file", batch_path),
-        *args._protected_output_paths,
+        *((label, path) for label, path in input_paths if path.exists()),
     )
     reject_output_aliases(
         args.out,
         [
-            *args._protected_batch_paths,
-            ("Nexus context", Path(context_value) if context_value is not None else None),
+            ("batch file", batch_path),
             *input_paths,
+            ("Nexus context", args.selection.context),
         ],
         option_label="batch --out",
     )
-    if args.out is not None:
-        uses_context = any(
-            isinstance(line.parsed, argparse.Namespace) and line.parsed.allow_batch and line.parsed._uses_context
-            for line in command_lines
-        )
-        protect_output_context(args, discover_only=args.lint or not uses_context)
-    if args.lint:
-        payload = _lint_batch(
-            command_lines=command_lines,
-            batch_path=batch_path,
-            out_path=args.out,
-            parent_args=args,
-        )
-        artifacts: list[dict[str, Any]] = []
-        if args.out is not None:
-            fmt = json_or_jsonl_from_path(args.out)
-            path = Path(args.out)
-            value = payload["results"] if fmt == "jsonl" else payload
-            output = write_output_result(value, fmt=fmt, out_path=path, stem="batch")
-            if output.artifact is not None:
-                artifacts.append(output.artifact)
-        return CommandResult(
-            render_op="batch",
-            value=payload,
-            exit_code=0 if payload["ok"] else 1,
-            stderr_lines=failure_lines(payload),
-            artifacts=artifacts,
-        )
+    child_has_output = any(line.parsed.command.allow_batch and bool(line.parsed.outputs) for line in command_lines)
+    if args.out is not None or child_has_output:
+        uses_context = any(line.parsed.command.allow_batch and line.parsed.command.nexus for line in command_lines)
+        protect_output_context(args, discover_only=args.params["lint"] or args.out is None or not uses_context)
+    if args.params["lint"]:
+        return _lint_batch(command_lines=command_lines, batch_path=batch_path, parent_args=args)
     _reject_mutating_batch_without_out(command_lines=command_lines, out_path=args.out)
-    terminal_error: BaseException | None = None
-    terminal_stage: str | None = None
-    checkpoint_error: BaseException | None = None
-    initial_checkpoint = _batch_payload(
-        rows,
-        batch_path=batch_path,
-        finalization={"status": "pending"},
-    )
+    journal = BatchJournal(batch_path, args.out)
+    result = None
     try:
-        _write_batch_payload(initial_checkpoint, out_path=args.out)
-    except (Exception, KeyboardInterrupt) as exc:
-        terminal_error = exc
-        terminal_stage = "batch_initialization"
-        command_lines = []
+        with defer_sigint() as interruptible:
+            result = _execute_batch(args, execute_child, command_lines, journal, interruptible)
+    except KeyboardInterrupt:
+        # Publication and result selection already completed if the guard
+        # delivered a signal after _execute_batch returned its result.
+        if result is None or args.batch_journal_pending or args.out is None:
+            raise
+    return result
 
-    for line in command_lines:
-        line_number = line.line_number
-        stripped = line.command
-        started = time.perf_counter()
-        rows_before = len(rows)
-        try:
-            parsed = _prepare_batch_command(line, args)
-            parsed._relative_path_base_dir = batch_dir
-            parsed._batch_mode = True
-            result = _execute_batch_args(parsed)
-            record = _line_record(
-                line=line_number,
-                command=stripped,
-                status="ok" if result.exit_code == 0 else "failed",
-                exit_code=result.exit_code,
-                stderr=_render_child_failure(result) if result.exit_code != 0 else None,
-                result=result.value,
-                timing_ms=(time.perf_counter() - started) * 1000.0,
-                artifacts=list(result.artifacts),
-            )
-            # Record the row before serializing a read-only child's own --out
-            # file, so a write failure cannot erase the fact that it ran.
-            rows.append(record)
+
+def _execute_batch(
+    args: Invocation,
+    execute_child: ChildExecutor,
+    command_lines: list[PreparedBatchLine],
+    journal: BatchJournal,
+    interruptible: Callable[[], AbstractContextManager[None]],
+) -> CommandResult:
+    finalization = BatchFinalization()
+    args.batch_journal_pending = args.out is not None
+    stage: BatchStage = "batch_initialization"
+    try:
+        with interruptible():
+            journal.write()
+        stage = "batch_execution"
+        for line in command_lines:
+            with interruptible():
+                started = time.perf_counter()
+            record: BatchRow | None = None
             try:
-                record["artifacts"] = _serialize_child_if_needed(result, parsed)
-            except OSError as exc:
-                record["status"] = "failed"
-                if record["exit_code"] == 0:
-                    record["exit_code"] = 1
-                output_message = f"command ran but writing its --out file failed: {exc}"
-                existing_message = str(record.get("stderr") or "").strip()
-                record["stderr"] = f"{existing_message}\n{output_message}" if existing_message else output_message
-            except KeyboardInterrupt as exc:
-                terminal_error = exc
-                terminal_stage = "child_output"
-                record["status"] = "interrupted"
-                record["exit_code"] = 130
-                output_message = "command ran but writing its --out file was interrupted"
-                existing_message = str(record.get("stderr") or "").strip()
-                record["stderr"] = f"{existing_message}\n{output_message}" if existing_message else output_message
-            except Exception as exc:
-                terminal_error = exc
-                terminal_stage = "child_output"
-                record["status"] = "failed"
-                if record["exit_code"] == 0:
-                    record["exit_code"] = 1
-                detail = str(exc).strip() or exc.__class__.__name__
-                output_message = f"command ran but rendering or writing its --out file failed: {detail}"
-                existing_message = str(record.get("stderr") or "").strip()
-                record["stderr"] = f"{existing_message}\n{output_message}" if existing_message else output_message
-            if record["exit_code"] != 0 and args.fail_fast:
-                break
-        except (BatchParseError, NexusSessionError, CliUserError) as exc:
-            rows.append(
-                _line_record(
-                    line=line_number,
-                    command=stripped,
-                    status="failed",
-                    exit_code=int(getattr(exc, "exit_code", 1)),
-                    stderr=str(exc) or exc.__class__.__name__,
-                    timing_ms=(time.perf_counter() - started) * 1000.0,
+                with interruptible():
+                    parsed = _prepare_batch_command(line, args)
+                    parsed.in_batch = True
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        result = execute_child(parsed)
+                record = line.record(
+                    exit_code=result.exit_code,
+                    stderr=_render_child_failure(result) if result.exit_code != 0 else None,
+                    result=result.value,
+                    started=started,
+                    artifacts=result.artifacts,
                 )
-            )
-            if args.fail_fast:
-                break
-        except KeyboardInterrupt as exc:
-            terminal_error = exc
-            terminal_stage = "batch_execution"
-            rows.append(
-                _line_record(
-                    line=line_number,
-                    command=stripped,
-                    status="interrupted",
-                    exit_code=130,
-                    stderr="interrupted by user",
-                    timing_ms=(time.perf_counter() - started) * 1000.0,
-                )
-            )
-        except Exception as exc:
-            terminal_error = exc
-            terminal_stage = "batch_execution"
-            message = str(exc).strip() or exc.__class__.__name__
-            rows.append(
-                _line_record(
-                    line=line_number,
-                    command=stripped,
-                    status="failed",
-                    exit_code=1,
-                    stderr=f"unexpected {exc.__class__.__name__}: {message}",
-                    timing_ms=(time.perf_counter() - started) * 1000.0,
-                )
-            )
-        finally:
-            # Checkpoint after every line so an interrupted mutating batch leaves
-            # an ordered record of which commands ran. Stop if the journal can no
-            # longer be updated; continuing would create unlogged mutations.
-            if len(rows) != rows_before:
                 try:
-                    checkpoint = _batch_payload(
-                        rows,
-                        batch_path=batch_path,
-                        finalization={"status": "pending"},
-                    )
-                    _write_batch_payload(checkpoint, out_path=args.out)
-                except (Exception, KeyboardInterrupt) as exc:
-                    checkpoint_error = exc
-                    if terminal_error is None:
-                        terminal_error = exc
-                        terminal_stage = "batch_checkpoint"
-        if terminal_error is not None:
-            break
+                    if parsed.out is not None:
+                        with interruptible():
+                            record["artifacts"].extend(emit_result(result, fmt=parsed.format, out_path=parsed.out))
+                except BaseException as exc:
+                    if not isinstance(exc, OSError):
+                        finalization.record("child_output", exc)
+                    if isinstance(exc, Exception):
+                        record["status"] = "failed"
+                        record["exit_code"] = record["exit_code"] or 1
+                        action = "writing" if isinstance(exc, OSError) else "rendering or writing"
+                        output_message = f"command ran but {action} its --out file failed: {error_diagnostic(exc)}"
+                    else:
+                        record["status"] = "interrupted"
+                        record["exit_code"] = 130 if isinstance(exc, KeyboardInterrupt) else 1
+                        output_message = "command ran but writing its --out file was interrupted"
+                    existing_message = record.get("stderr", "").strip()
+                    record["stderr"] = f"{existing_message}\n{output_message}" if existing_message else output_message
+            except (NexusSessionError, CliUserError) as exc:
+                record = line.record(exit_code=1, stderr=error_diagnostic(exc), started=started)
+            except BaseException as exc:
+                finalization.record("batch_execution", exc)
+                interrupted = not isinstance(exc, Exception)
+                message = str(exc).strip() or type(exc).__name__
+                if isinstance(exc, KeyboardInterrupt):
+                    message = "interrupted by user"
+                elif not interrupted:
+                    message = f"unexpected {type(exc).__name__}: {message}"
+                record = line.record(
+                    interrupted=interrupted,
+                    exit_code=130 if isinstance(exc, KeyboardInterrupt) else 1,
+                    stderr=error_diagnostic(exc, message),
+                    started=started,
+                )
+            finally:
+                # Checkpoint after every line so an interrupted mutating batch leaves
+                # an ordered record of which commands ran. Stop if the journal can no
+                # longer be updated; continuing would create unlogged mutations.
+                if record is not None:
+                    try:
+                        journal.rows.append(record)
+                        with interruptible():
+                            journal.write()
+                    except BaseException as exc:
+                        if not journal.rows or journal.rows[-1] is not record:
+                            journal.rows.append(record)
+                        finalization.record("batch_checkpoint", exc)
+            if finalization.primary is not None or (record["exit_code"] and args.params["fail_fast"]):
+                break
 
-    close_error: BaseException | None = None
-    session = getattr(args, "_nexus_session", None)
-    if session is not None:
-        try:
-            session.close()
-        except BaseException as exc:
-            close_error = exc
-            if isinstance(exc, KeyboardInterrupt) and terminal_error is None:
-                terminal_error = exc
-                terminal_stage = "database_save_or_session_close"
+    except BaseException as exc:
+        finalization.record(stage, exc)
+    finally:
+        session = args.session
+        if session is not None:
+            try:
+                with interruptible():
+                    session.close()
+            except BaseException as exc:
+                finalization.record("database_save_or_session_close", exc)
+                if isinstance(exc, KeyboardInterrupt):
+                    # SIGINT may have arrived before entering close. The
+                    # idempotent retry settles custody before writing the journal.
+                    try:
+                        session.close()
+                    except BaseException as close_error:
+                        finalization.record("database_save_or_session_close", close_error)
 
-    close_failure: dict[str, Any] | None = None
-    if close_error is not None:
-        close_failure = {
-            "status": "failed",
-            "stage": "database_save_or_session_close",
-            "persistence": "unconfirmed",
-            "error_kind": (
-                close_error.kind if isinstance(close_error, NexusSessionError) else close_error.__class__.__name__
-            ),
-            "error": str(close_error).strip() or close_error.__class__.__name__,
-        }
-        raw_notes = getattr(close_error, "__notes__", None)
-        if isinstance(raw_notes, list):
-            notes = [str(note).strip() for note in raw_notes if str(note).strip()]
-            if notes:
-                close_failure["notes"] = notes
-
-    finalization: dict[str, Any]
-    if terminal_error is not None:
-        interrupted = isinstance(terminal_error, KeyboardInterrupt)
-        error_message = str(terminal_error).strip()
-        if not error_message:
-            error_message = "interrupted by user" if interrupted else terminal_error.__class__.__name__
-        finalization = {
-            "status": "interrupted" if interrupted else "failed",
-            "stage": terminal_stage or "batch_execution",
-            "error_kind": "keyboard_interrupt" if interrupted else terminal_error.__class__.__name__,
-            "error": error_message,
-            "session_finalization": {"status": "ok"},
-        }
-        if close_failure is not None:
-            finalization["persistence"] = "unconfirmed"
-            finalization["session_finalization"] = close_failure
-    elif close_failure is not None:
-        finalization = close_failure
-    else:
-        finalization = {"status": "ok"}
-
-    if checkpoint_error is not None and checkpoint_error is not terminal_error:
-        finalization["checkpoint_finalization"] = {
-            "status": "failed",
-            "stage": "batch_checkpoint",
-            "error_kind": checkpoint_error.__class__.__name__,
-            "error": str(checkpoint_error).strip() or checkpoint_error.__class__.__name__,
-        }
-
-    payload = _batch_payload(rows, batch_path=batch_path, finalization=finalization)
-    artifacts: list[dict[str, Any]] = []
+    artifacts: list[Artifact] = []
     try:
-        artifacts = _write_batch_payload(payload, out_path=args.out)
-    except (Exception, KeyboardInterrupt) as exc:
-        output_failure = {
-            "status": "failed",
-            "stage": "batch_output",
-            "error_kind": "output_write_failed",
-            "exception_type": exc.__class__.__name__,
-            "error": str(exc) or exc.__class__.__name__,
-        }
-        if isinstance(exc, KeyboardInterrupt) and terminal_error is None:
-            terminal_error = exc
-            terminal_stage = "batch_output"
-            prior_finalization = finalization
-            finalization = {
-                "status": "interrupted",
-                "stage": "batch_output",
-                "error_kind": "keyboard_interrupt",
-                "error": "interrupted by user",
-                "session_finalization": (
-                    {"status": "ok"} if prior_finalization["status"] == "ok" else prior_finalization
-                ),
-            }
-        elif finalization["status"] == "ok":
-            finalization = {
-                "status": "failed",
-                "stage": "batch_output",
-                "error_kind": "output_write_failed",
-                "error": output_failure["error"],
-                "session_finalization": {"status": "ok"},
-            }
-        else:
-            finalization["output_finalization"] = output_failure
-        payload = _batch_payload(rows, batch_path=batch_path, finalization=finalization)
+        with interruptible():
+            artifacts = journal.write(journal.report(finalization.report()))
+        args.batch_journal_pending = False
+    except BaseException as exc:
+        finalization.record("batch_output", exc)
+        finalization.publication_notes.append(
+            f"could not confirm the final journal at {args.out}. Its visible contents may be stale"
+        )
 
-    exit_code = 130 if isinstance(terminal_error, KeyboardInterrupt) else (0 if payload["ok"] else 1)
-    return CommandResult(
+    payload = journal.report(finalization.report())
+    failure = finalization.primary.error if finalization.primary is not None else None
+    result = CommandResult(
         render_op="batch",
         value=payload,
-        exit_code=exit_code,
-        stderr_lines=failure_lines(payload),
+        exit_code=130 if isinstance(failure, KeyboardInterrupt) else int(not payload["ok"]),
+        stderr_lines=_failure_lines(payload),
         artifacts=artifacts,
     )
+    if failure is not None and not isinstance(failure, Exception):
+        if isinstance(failure, KeyboardInterrupt):
+            # main renders the finished journal even when the requested output is stdout.
+            args.interrupted_batch = result
+        else:
+            for note in finalization.publication_notes:
+                failure.add_note(note)
+        raise failure
+    return result
 
 
-def register(
-    root_parser: argparse.ArgumentParser, subparsers: argparse._SubParsersAction[argparse.ArgumentParser]
-) -> None:
-    parser = add_command(
-        root_parser, subparsers, "batch", help_text="Apply one idac subcommand per line from a batch file"
-    )
-    parser.formatter_class = argparse.RawDescriptionHelpFormatter
-    parser.epilog = """batch file format:
+def register(root: click.Group) -> None:
+    root.add_command(
+        Command(
+            "batch",
+            "Apply one idac subcommand per line from a batch file",
+            CommandWrapper(partial(run, root=root)),
+            allow_preview=False,
+            allow_batch=False,
+            output_format=None,
+            epilog="""batch file format:
   - one shell-like idac subcommand per line
   - omit the leading `idac`; a leading `idac` is also accepted
   - blank lines and lines starting with # are ignored
@@ -830,19 +663,20 @@ example recovery.idac:
   preview function prototype set sub_401000 --decl-file sub_401000.h
   function prototype set sub_401000 --decl-file sub_401000.h
   function locals update sub_401000 --local-id 'stack(16)@0x1000' --rename count
-"""
-    add_context_options(parser)
-    parser.add_argument(
-        "batch_file",
-        type=Path,
-        metavar="BATCH_FILE",
-        help="Read one shell-like idac subcommand per line from this file",
-    )
-    parser.add_argument("-o", "--out", type=Path, help="Write ordered batch results to a JSON or JSONL file")
-    parser.add_argument("--fail-fast", action="store_true", help="Stop after the first failing command")
-    parser.add_argument("--lint", action="store_true", help="Parse and validate batch commands without executing them")
-    parser.set_defaults(
-        run=bind_root_handler(root_parser, run),
-        allow_batch=False,
-        allow_preview=False,
+""",
+            params=[
+                click.Argument(
+                    ["batch_file"],
+                    type=Path,
+                    metavar="BATCH_FILE",
+                    help="Read one shell-like idac subcommand per line from this file",
+                ),
+                OutputOption(
+                    ["-o", "--out"],
+                    help="Write ordered batch results to a JSON or JSONL file",
+                ),
+                click.Option(["--fail-fast"], is_flag=True, help="Stop after the first failing command"),
+                click.Option(["--lint"], is_flag=True, help="Parse and validate batch commands without executing them"),
+            ],
+        )
     )

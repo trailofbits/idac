@@ -28,6 +28,7 @@ def failed_type_preview_session(monkeypatch: pytest.MonkeyPatch) -> None:
                         "diagnostics": [{"line": 1, "message": "base class is incomplete"}],
                     },
                     "preview_mode": "undo",
+                    "preview": True,
                     "persisted": False,
                 }
             return {"name": "later_type"}

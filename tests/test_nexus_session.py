@@ -418,6 +418,25 @@ def test_wrong_mutation_result_shape_preserves_the_prior_checkpoint(tmp_path, en
     assert_worker_retired_without_save(runtime, instance)
 
 
+def test_cli_rejects_invalid_python_result_before_checkpoint(tmp_path, monkeypatch, capsys):
+    from idac.cli import main
+
+    database = tmp_path / "sample.i64"
+    database.touch()
+    instance = FakeInstance("worker", "idalib", idb_path=str(database))
+    handle = FakeHandle(instance)
+    handle.python_result["result"] = {"result": 7}
+    runtime = FakeRuntime(open_handle=handle)
+    monkeypatch.setenv("IDA_NEXUS_STATE_DIR", str(tmp_path / "nexus"))
+    monkeypatch.setattr(nexus_module, "load_nexus_api", lambda: fake_api(runtime))
+
+    assert main(["py", "exec", "-c", str(database), "--code", "result = 7"]) == 1
+
+    assert "invalid Python result" in capsys.readouterr().err
+    assert handle.save_calls == 0
+    assert_worker_retired_without_save(runtime, instance)
+
+
 def reader_schedules():
     for hosted in (False, True):
         events = ("B-open", "B-close", "A-read")

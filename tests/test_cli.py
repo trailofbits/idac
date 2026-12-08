@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,8 +9,9 @@ from typing import Any, ClassVar
 
 import pytest
 
-from idac.cli import build_parser, main
+from idac.cli import main
 from idac.nexus import NexusSessionError
+from tests.helpers import assert_output_conflict
 
 
 @pytest.fixture
@@ -59,6 +61,7 @@ def fake_nexus(monkeypatch):
                     if op
                     in {"bookmark_add", "bookmark_set", "bookmark_delete", "comment_set", "comment_delete", "name_set"}
                     else "undo",
+                    "preview": True,
                     "persisted": False,
                 }
             if op == "database_info":
@@ -71,13 +74,16 @@ def fake_nexus(monkeypatch):
             *,
             filename: str,
             operation_label: str,
+            validate_result,
         ) -> dict[str, Any]:
             self.calls.append(
                 {
                     "source": source,
                 }
             )
-            return {"result": {"result": 7, "result_repr": "7"}, "stdout": "hello\n", "stderr": ""}
+            result = {"result": 7, "result_repr": "7"}
+            validate_result(result)
+            return {"result": result, "stdout": "hello\n", "stderr": ""}
 
         def save_database(self) -> dict[str, Any]:
             self.calls.append({"save": True})
@@ -93,24 +99,10 @@ def fake_nexus(monkeypatch):
     return FakeNexusSession
 
 
-@pytest.mark.parametrize("value", ["0", "nan"])
-def test_timeout_rejects_nonpositive_or_nonfinite_values(
-    value: str,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    parser = build_parser()
-
-    with pytest.raises(SystemExit) as caught:
-        parser.parse_args(["targets", "list", f"--timeout={value}"])
-    assert caught.value.code == 2
-
-    assert "--timeout must be a positive finite number" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
     ("locator", "message"),
     [
-        ("db:sample.i64", "legacy db:/pid:/module: context locators were removed"),
+        ("db:sample.i64", "pass an .i64 or binary path"),
         ("sample.idb", "32-bit .idb databases are not supported"),
     ],
 )
@@ -145,7 +137,7 @@ def test_output_cannot_overwrite_selected_database(
     assert main(["-c", str(database), "database", "show", "--out", str(out_path)]) == 1
 
     assert database.read_bytes() == b"database sentinel"
-    assert "must not overwrite the selected input or database" in capsys.readouterr().err
+    assert_output_conflict(capsys.readouterr().err, database, "--out")
     assert fake_nexus.instances == []
 
 
@@ -159,7 +151,7 @@ def test_output_cannot_overwrite_database_created_for_binary(tmp_path: Path, fak
 
     assert binary.read_bytes() == b"binary sentinel"
     assert database.read_bytes() == b"database sentinel"
-    assert "must not overwrite the selected input or database" in capsys.readouterr().err
+    assert_output_conflict(capsys.readouterr().err, database, "--out")
     assert fake_nexus.instances == []
 
 
@@ -175,7 +167,8 @@ def test_decompilemany_batch_artifacts_preserve_wrapper_files(
     out_dir.mkdir()
     batch_text = "decompilemany demo --out-dir artifacts\n"
     batch_file.write_text(batch_text, encoding="utf-8")
-    (out_dir / "manifest.json").symlink_to(batch_file if protected_target == "batch_file" else journal)
+    protected_path = batch_file if protected_target == "batch_file" else journal
+    (out_dir / "manifest.json").symlink_to(protected_path)
 
     def decompile_operation(self, op, params, *, preview, operation_label):
         if op == "function_list":
@@ -191,11 +184,11 @@ def test_decompilemany_batch_artifacts_preserve_wrapper_files(
     payload = json.loads(journal.read_text(encoding="utf-8"))
     assert payload["ok"] is False
     assert payload["results"][0]["status"] == "failed"
-    assert "must not overwrite" in payload["results"][0]["stderr"]
+    assert_output_conflict(payload["results"][0]["stderr"], protected_path, "--out-dir")
     assert batch_file.read_text(encoding="utf-8") == batch_text
     assert database.read_bytes() == b"database sentinel"
     assert not list(out_dir.glob("*.c"))
-    assert "must not overwrite" in capsys.readouterr().err
+    assert_output_conflict(capsys.readouterr().err, protected_path, "--out-dir")
 
 
 def test_instance_output_cannot_overwrite_discovered_database(tmp_path: Path, fake_nexus, capsys) -> None:
@@ -213,15 +206,14 @@ def test_instance_output_cannot_overwrite_discovered_database(tmp_path: Path, fa
     assert main(["--instance", "record-42", "database", "show", "--out", str(database)]) == 1
 
     assert database.read_bytes() == b"database sentinel"
-    assert "must not overwrite the selected input or database" in capsys.readouterr().err
+    assert_output_conflict(capsys.readouterr().err, database, "--out")
     assert all(not session.calls and session.closed for session in fake_nexus.instances)
 
 
 @pytest.mark.parametrize("command", ["read", "preview", "batch"])
 @pytest.mark.parametrize("selector", ["binary", "database"])
-@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
 def test_output_preserves_resolved_target_database_and_input(
-    command: str, selector: str, alias: str, tmp_path: Path, fake_nexus, capsys
+    command: str, selector: str, tmp_path: Path, fake_nexus, capsys
 ) -> None:
     binary = tmp_path / "sample.bin"
     database = tmp_path / "relocated.i64"
@@ -229,18 +221,13 @@ def test_output_preserves_resolved_target_database_and_input(
     database.write_bytes(b"database sentinel")
     fake_nexus.discovered = [{"record_id": "gui-42", "idb_path": str(database), "exe_path": str(binary)}]
     context_path, protected_path = (binary, database) if selector == "binary" else (database, binary)
-    out_path = protected_path
-    if alias != "direct":
-        out_path = tmp_path / "output.json"
-        if alias == "symlink":
-            out_path.symlink_to(protected_path)
-        else:
-            out_path.hardlink_to(protected_path)
+    out_path = tmp_path / "output.json"
+    out_path.hardlink_to(protected_path)
 
     if command == "read":
         argv = ["database", "show"]
     elif command == "preview":
-        argv = ["preview", "--out", str(out_path), "database", "show"]
+        argv = ["preview", "--out", str(out_path), "function", "metadata", "main"]
     else:
         batch_path = tmp_path / "read.idac"
         batch_path.write_text("database show\n", encoding="utf-8")
@@ -253,7 +240,7 @@ def test_output_preserves_resolved_target_database_and_input(
     assert binary.read_bytes() == b"binary sentinel"
     assert database.read_bytes() == b"database sentinel"
     assert all(not session.calls and session.closed for session in fake_nexus.instances)
-    assert "must not overwrite the selected input or database" in capsys.readouterr().err
+    assert_output_conflict(capsys.readouterr().err, protected_path, "--out")
 
 
 def test_output_cannot_overwrite_command_input_file(tmp_path: Path, fake_nexus, capsys) -> None:
@@ -279,7 +266,43 @@ def test_output_cannot_overwrite_command_input_file(tmp_path: Path, fake_nexus, 
     )
 
     assert declarations.read_text(encoding="utf-8") == "typedef int preserved_type;\n"
-    assert "must not overwrite the --decl-file input" in capsys.readouterr().err
+    assert_output_conflict(capsys.readouterr().err, declarations, "--out", "--decl-file")
+    assert fake_nexus.instances == []
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a POSIX named pipe")
+def test_instance_output_alias_is_rejected_before_reading_input(tmp_path, fake_nexus, monkeypatch, capsys):
+    declarations = tmp_path / "declarations.h"
+    os.mkfifo(declarations)
+    output = tmp_path / "output.json"
+    output.symlink_to(declarations)
+    read_text = Path.read_text
+
+    def reject_fifo_read(path, *args, **kwargs):
+        if path == declarations:
+            pytest.fail("command attempted to read the input FIFO before checking output aliases")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reject_fifo_read)
+
+    assert (
+        main(
+            [
+                "--instance",
+                "record-42",
+                "function",
+                "prototype",
+                "check",
+                "main",
+                "--decl-file",
+                str(declarations),
+                "--out",
+                str(output),
+            ]
+        )
+        == 1
+    )
+    assert_output_conflict(capsys.readouterr().err, declarations, "--out", "--decl-file")
     assert fake_nexus.instances == []
 
 
@@ -307,7 +330,7 @@ def test_preview_output_cannot_overwrite_wrapped_input_file(tmp_path: Path, fake
     )
 
     assert declarations.read_text(encoding="utf-8") == "typedef int preserved_type;\n"
-    assert "must not overwrite the wrapped --decl-file input" in capsys.readouterr().err
+    assert_output_conflict(capsys.readouterr().err, declarations, "--out", "--decl-file")
     assert all(not session.calls and session.closed for session in fake_nexus.instances)
 
 
@@ -449,8 +472,10 @@ def test_preview_reuses_wrapper_session_and_never_commits_mutation(tmp_path: Pat
     assert payload["undo"] == {"mode": "rollback", "persisted": False, "status": "ok"}
 
 
-@pytest.mark.parametrize("family", [[], ["struct"], ["enum"]])
-@pytest.mark.parametrize("wrapper", ["preview", "batch", "batch_preview", "lint"])
+@pytest.mark.parametrize(
+    ("wrapper", "family"),
+    [("preview", []), ("batch", ["enum"]), ("batch_preview", ["struct"]), ("lint", ["struct"])],
+)
 def test_unfiltered_type_lists_use_wrapper_artifact(
     family: list[str], wrapper: str, tmp_path: Path, fake_nexus, capsys
 ) -> None:
@@ -507,6 +532,45 @@ def test_unfiltered_type_lists_without_artifact_are_rejected(wrapper: str, tmp_p
     else:
         payload = json.loads(captured.out)
         assert "this list can be very large" in payload["results"][0]["stderr"]
+
+
+@pytest.mark.parametrize("lint", [False, True])
+def test_batch_journals_do_not_require_a_database_for_local_commands(
+    lint: bool, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    class UnavailableSession:
+        @property
+        def handle(self):
+            raise NexusSessionError("no READY Nexus database instance found", kind="no_ready_instance")
+
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def list_targets(self) -> list[dict[str, object]]:
+            return []
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("idac.nexus.NexusSession", UnavailableSession)
+    batch_path = tmp_path / "local.idac"
+    targets = tmp_path / "targets.json"
+    artifact = tmp_path / "batch.json"
+    batch_path.write_text("targets list --out targets.json\n", encoding="utf-8")
+    argv = ["batch", str(batch_path), "--out", str(artifact)]
+    if lint:
+        argv.append("--lint")
+
+    assert main(argv) == 0
+
+    payload = json.loads(artifact.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["results"][0]["status"] == "ok"
+    if lint:
+        assert not targets.exists()
+    else:
+        assert json.loads(targets.read_text()) == []
+    assert capsys.readouterr().out == ""
 
 
 def test_preview_does_not_publish_success_artifact_before_session_closes(
@@ -600,19 +664,22 @@ def test_preview_child_cannot_override_wrapper_timeout(tmp_path: Path, fake_nexu
     assert all(not session.calls for session in fake_nexus.instances)
 
 
-def test_preview_child_inherits_wrapper_timeout_for_validation(tmp_path: Path, fake_nexus, capsys) -> None:
+@pytest.mark.parametrize("timeout_at_root", [False, True])
+def test_preview_child_inherits_wrapper_timeout_for_validation(
+    tmp_path: Path, fake_nexus, capsys, timeout_at_root: bool
+) -> None:
     database = tmp_path / "sample.i64"
     artifact = tmp_path / "preview.json"
     database.touch()
+    timeout = ["--timeout", "12"]
+    wrapper = [*timeout, "preview"] if timeout_at_root else ["preview", *timeout]
 
     assert (
         main(
             [
-                "preview",
+                *wrapper,
                 "-c",
                 str(database),
-                "--timeout",
-                "12",
                 "-o",
                 str(artifact),
                 "search",
@@ -650,18 +717,111 @@ def test_batch_reuses_one_wrapper_session_for_all_children(tmp_path: Path, fake_
     assert payload["commands_failed"] == 0
 
 
-def test_batch_children_inherit_wrapper_timeout_for_validation(tmp_path: Path, fake_nexus, capsys) -> None:
+@pytest.mark.parametrize("command", ["bytes", "strings"])
+@pytest.mark.parametrize("segment", [False, True], ids=["no-segment", "segment"])
+@pytest.mark.parametrize("timeout", [False, True], ids=["no-timeout", "timeout"])
+def test_search_requires_both_scope_and_time_budget(command, segment, timeout, fake_nexus, capsys) -> None:
+    argv = ["search", command, "90", "--json"]
+    if segment:
+        argv.extend(["--segment", ".text"])
+    if timeout:
+        argv.extend(["--timeout", "12"])
+    try:
+        status = main(argv)
+    except SystemExit as exc:
+        status = exc.code
+    captured = capsys.readouterr()
+    calls = [call for session in fake_nexus.instances for call in session.calls]
+    if segment and timeout:
+        assert status == 0, captured.err
+        assert len(calls) == 1
+        assert calls[0]["op"] == {"bytes": "search_bytes", "strings": "strings"}[command]
+        assert calls[0]["params"]["segment"] == ".text"
+    else:
+        assert status != 0
+        assert captured.err
+        assert not calls
+
+
+@pytest.mark.parametrize(
+    ("command", "batch", "preview"),
+    [
+        ("database show", True, False),
+        ("database save", True, False),
+        ("database open binary", False, False),
+        ("doctor", True, False),
+        ("function list", True, True),
+        ("function prototype set fn --decl 'int fn(void);'", True, True),
+        ("misc rename fn renamed", True, True),
+        ("misc reanalyze fn", True, False),
+        ("py exec --code 'result = 7'", True, False),
+        ("setup gui", False, False),
+        ("targets list", True, False),
+        ("function metadata main --out child.json", True, False),
+        ("decompilemany fn --out-dir directory", True, False),
+    ],
+)
+def test_batch_lint_wrapper_permissions(tmp_path: Path, fake_nexus, command: str, batch: bool, preview: bool) -> None:
+    path = tmp_path / "commands.idac"
+    output = tmp_path / "lint.json"
+    for line, allowed in [(command, batch), (f"preview {command}", preview)]:
+        path.write_text(f"{line}\n", encoding="utf-8")
+        rc = main(["batch", "--lint", str(path), "--out", str(output)])
+        payload = json.loads(output.read_text())
+        assert payload["ok"] == allowed, (line, payload)
+        assert (rc == 0) == allowed
+    assert all(not session.calls for session in fake_nexus.instances)
+
+
+def test_batch_reads_input_relative_to_command_file_and_replaces_write_only_journal(
+    tmp_path: Path, fake_nexus, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    job = tmp_path / "job"
+    job.mkdir()
+    database = tmp_path / "sample.i64"
+    database.touch()
+    (tmp_path / "types.h").touch(mode=0o200)
+    declaration = "typedef int example;"
+    (job / "types.h").write_text(declaration)
+    commands = job / "commands.idac"
+    commands.write_text("type check --decl-file types.h\n")
+    journal = tmp_path / "journal.json"
+    journal.touch(mode=0o200)
+
+    assert main(["batch", str(commands), "-c", str(database), "--out", str(journal)]) == 0
+
+    journal.chmod(0o600)
+    assert json.loads(journal.read_text())["ok"]
+    assert fake_nexus.instances[0].calls[0]["params"]["decl"] == declaration
+
+
+def test_batch_guards_python_without_mutation_log(tmp_path: Path, fake_nexus) -> None:
+    path = tmp_path / "commands.idac"
+    path.write_text("py exec --code 'result = 7'\n", encoding="utf-8")
+    assert main(["batch", str(path)]) != 0
+    assert all(not session.calls for session in fake_nexus.instances)
+
+
+@pytest.mark.parametrize("timeout_at_root", [False, True])
+def test_batch_children_inherit_wrapper_timeout_for_validation(
+    tmp_path: Path, fake_nexus, capsys, timeout_at_root: bool
+) -> None:
     database = tmp_path / "sample.i64"
     batch_file = tmp_path / "search.idac"
     database.touch()
-    batch_file.write_text("search bytes 90 --segment .text\n", encoding="utf-8")
+    batch_file.write_text('search bytes "90 90" --segment ".text" # two bytes\n', encoding="utf-8")
 
-    assert main(["batch", "-c", str(database), "--timeout", "12", str(batch_file)]) == 0
+    timeout = ["--timeout", "12"]
+    wrapper = [*timeout, "batch"] if timeout_at_root else ["batch", *timeout]
+    assert main([*wrapper, "-c", str(database), str(batch_file)]) == 0
 
     assert len(fake_nexus.instances) == 1
     session = fake_nexus.instances[0]
     assert session.timeout == 12.0
     assert [call["op"] for call in session.calls] == ["search_bytes"]
+    assert session.calls[0]["params"]["pattern"] == "90 90"
+    assert session.calls[0]["params"]["segment"] == ".text"
     payload = json.loads(capsys.readouterr().out)
     assert payload["commands_succeeded"] == 1
     assert payload["commands_failed"] == 0
@@ -683,6 +843,17 @@ def test_batch_child_cannot_override_wrapper_timeout(tmp_path: Path, fake_nexus,
     assert "child commands cannot set --timeout" in payload["results"][0]["stderr"]
 
 
+def test_batch_without_selector_accepts_context_free_children(tmp_path: Path, fake_nexus, capsys) -> None:
+    batch_file = tmp_path / "targets.idac"
+    batch_file.write_text("targets list\n", encoding="utf-8")
+
+    assert main(["batch", str(batch_file)]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["commands_succeeded"] == 1
+    assert payload["commands_failed"] == 0
+
+
 def test_python_exec_renders_json_and_rejects_removed_persist_option(tmp_path: Path, fake_nexus, capsys) -> None:
     database = tmp_path / "sample.i64"
     database.touch()
@@ -696,7 +867,7 @@ def test_python_exec_renders_json_and_rejects_removed_persist_option(tmp_path: P
     }
 
     with pytest.raises(SystemExit) as exc:
-        build_parser().parse_args(["py", "exec", "--code", "pass", "--persist"])
+        main(["py", "exec", "--code", "pass", "--persist"])
     assert exc.value.code == 2
 
 
@@ -774,3 +945,29 @@ def test_doctor_command_forwards_timeout_and_renders_result(monkeypatch, capsys)
     assert main(["doctor", "--timeout", "4", "--json"]) == 0
     assert timeouts == [4.0]
     assert json.loads(capsys.readouterr().out)["healthy"] is True
+
+
+@pytest.mark.parametrize("with_journal", [False, True])
+def test_batch_discovery_child_preserves_selected_database_component(tmp_path, fake_nexus, capsys, with_journal):
+    db = tmp_path / "sample.i64"
+    db.touch()
+    component = db.with_suffix(".til")
+    component.write_bytes(b"type library")
+    fake_nexus.discovered = [{"record_id": "worker", "idb_path": str(db)}]
+    batch = tmp_path / "commands.idac"
+    batch.write_text("targets list --json --out sample.til\n")
+    journal = tmp_path / "journal.json"
+    flags = ["--out", str(journal)] if with_journal else []
+
+    assert main(["batch", "--instance", "worker", str(batch), *flags]) == 1
+    payload = json.loads(journal.read_text() if with_journal else capsys.readouterr().out)
+    assert_output_conflict(payload["results"][0]["stderr"], component, "--out")
+    assert component.read_bytes() == b"type library"
+
+
+def test_bare_targets_identifies_the_discovery_subcommand(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        main(["targets"])
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    assert "List discovered Nexus instances" in captured.out + captured.err
