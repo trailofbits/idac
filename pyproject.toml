@@ -23,6 +23,8 @@ dependencies = [
 idac = "idac.cli:main"
 
 [dependency-groups]
+# Lock the PEP 517 backend for uv2nix builds.
+build = ["uv-build>=0.13.10,<0.14.0"]
 dev = [
     { include-group = "lint" },
     { include-group = "test" },
