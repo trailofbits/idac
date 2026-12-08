@@ -19,7 +19,7 @@ session or a headless database.
 - [Requirements](#requirements)
 - [Upgrading from 0.19](#upgrading-from-019)
 - [How it works](#how-it-works)
-- [Agent sandbox setup](#agent-sandbox-setup)
+- [Persistent Linux sessions](#persistent-linux-sessions)
 - [Usage](#usage)
 - [Highlights](#highlights)
 - [Agent plugin](#agent-plugin)
@@ -30,9 +30,7 @@ session or a headless database.
 
 - **Shell-native** — compose with pipes, `xargs`, `jq`, and your agent's existing
   tool-use loop. The CLI connects through Nexus; no separate MCP server is required.
-- **Agent-native by default** — every command can emit structured JSON (`-j`), and the
-  `idac` Agent Plugin teaches compatible agents to drive `idac` instead of guessing at
-  raw IDAPython.
+- **Structured output** — use `-j` for JSON results.
 - **Safe mutations** — supported mutations offer `preview`, which applies the change,
   captures the before/after, and restores it with IDA undo or an operation-specific rollback. Dry-run retypes,
   prototype changes, and other preview-capable edits before committing them.
@@ -44,7 +42,7 @@ session or a headless database.
 ## Demo
 
 Run this from a regular shell against the fixture committed in this repo. Agents
-using a per-command sandbox should first follow [Agent sandbox setup](#agent-sandbox-setup):
+using a per-command sandbox should first follow [Persistent Linux sessions](#persistent-linux-sessions):
 
 ```bash
 idac decompilemany "CreateHandler_" --out-dir decomp/ \
@@ -117,11 +115,9 @@ Restart IDA or load the installed Nexus component, then rerun `idac doctor` and
 `idac targets list --json`. Headless work does not require the GUI component.
 From a regular shell, select an existing database or binary with `-c` to start a
 managed worker. For Linux agents with per-command sandboxes, follow
-[Agent sandbox setup](#agent-sandbox-setup) before any database read or edit.
+[Persistent Linux sessions](#persistent-linux-sessions) before any database read or edit.
 
-For the agent guidance, install the Agent Plugin (see [Agent plugin](#agent-plugin)).
-
-`ida-hcli>=0.24.0` is an `idac` runtime dependency. Setup and diagnostics
+`ida-hcli>=0.29.0` is an `idac` runtime dependency. Setup and diagnostics
 run it through `idac`'s Python environment; they do not require `uvx` or a
 separately installed HCLI executable. Runtime dependencies use minimum versions;
 `uv.lock` records the resolved versions for reproducible development installs.
@@ -151,6 +147,8 @@ idac decompile "ExampleClass::method_1" -c sample.i64
 ```
 
 To run from a checkout without installing globally, use `uv run idac --help`.
+On Linux with Nix, run the packaged CLI with `nix run . -- --help` or check
+your configured IDA installation with `nix run . -- doctor`.
 
 ## Requirements
 
@@ -158,7 +156,7 @@ To run from a checkout without installing globally, use `uv run idac --help`.
 - **IDA Pro 9.4+** with the **Hex-Rays decompiler** for `decompile`, `ctree`,
   and class recovery.
 - A valid IDA license and an IDA Python environment on Python 3.11 or newer.
-- `ida-nexus>=0.13.2` and `ida-domain>=0.5.1`, installed as dependencies of `idac`.
+- `ida-nexus>=0.14.2` and `ida-domain>=0.6.0`, installed as dependencies of `idac`.
   Install the matching GUI component with
   `idac setup gui` when using a live GUI.
 - Linux for persistent shared sessions opened with `idac database open`.
@@ -175,10 +173,9 @@ compatibility. `idac` does not fall back to another backend.
 ## Upgrading from 0.19
 
 The rewrite requires Python 3.11+ and IDA Pro 9.4+. Install the matching Nexus GUI
-component with `idac setup gui` for live desktop work, and install the Agent Plugin
-separately for agent guidance.
+component with `idac setup gui` for live desktop work.
 
-If uv's `exclude-newer` policy makes `ida-nexus>=0.13.2` unavailable, installation
+If uv's `exclude-newer` policy makes `ida-nexus>=0.14.2` unavailable, installation
 fails during dependency resolution. Use a policy cutoff that admits the required
 Nexus release before upgrading; the resolver cannot satisfy this dependency with
 an older release.
@@ -189,10 +186,10 @@ Update existing commands and scripts as follows:
 |----------------|---------------|
 | `-c db:sample.i64` | `-c sample.i64`; existing binary paths work too |
 | `-c pid:1234`, `-c module:NAME`, or a bare module selector | `--instance RECORD_ID` from `idac targets list --json` |
-| A legacy `.idb` database | Convert it to `.i64` in IDA first |
+| An `.idb` database | Convert it to `.i64` in IDA first |
 | `misc plugin install` | `setup gui`, followed by restarting IDA or loading the Nexus component |
 | `misc skill install` | Install the [Agent Plugin](#agent-plugin) through your client's marketplace |
-| `idac docs` | Subcommand `--help`, `--full-help`, and the installed skill's references |
+| `idac docs` | Subcommand `--help` and `--full-help` |
 | `targets cleanup` | Use `database close --instance RECORD_ID` for a persistent database opened by idac |
 | `database save DESTINATION` | `database save` checkpoints the selected database; it accepts no destination path |
 | `py exec --persist` | Combine dependent Python work in one invocation; each execution has a fresh namespace |
@@ -224,65 +221,38 @@ targets fail explicitly. An operation is never retried on a different instance.
 Headless opens wait for auto-analysis, and successful headless mutations save
 automatically. Live GUI commands use the current analysis state and leave saving
 explicit. Persistent Linux sessions support worker reuse across commands and agents.
-See the [target and lifecycle guide](plugins/idac/skills/idac/references/targets-and-backends.md)
-for lease lifetime, command coordination, saves, and failure recovery.
 
 Use `idac targets list --json` to inspect discovery records and `idac doctor` to
 diagnose the local and remote runtime stack.
 
-## Agent sandbox setup
+## Persistent Linux sessions
 
-Linux command sandboxes can terminate detached IDA workers between tool calls.
-The [idac skill](plugins/idac/skills/idac/SKILL.md#database-lifetime-in-linux-command-sandboxes)
-covers safe startup and shutdown; its
-[hosted-session guide](plugins/idac/skills/idac/references/targets-and-backends.md#shared-hosted-sessions-linux)
-documents approvals, multi-agent coordination, and recovery.
+Keep `idac database open PATH --json` running as a foreground tool session, use
+its record with `--instance`, and finish with `idac database close --instance RECORD_ID`.
+The owner needs access to the IDA license. Use the same writable Nexus state directory
+for the owner and every client (`IDA_NEXUS_STATE_DIR`).
+The owner also closes automatically after five idle minutes (`--idle-timeout SECONDS`).
+Active commands prevent expiry and renew the timer when they finish.
+Forced termination of the tool session can bypass database cleanup.
+If discovery reports `recovery_required`, close the exact record with
+`idac database close --instance RECORD_ID --discard` before reopening it.
 
-Scaffold a project-local reversing workspace for sandboxed agents:
-
-```bash
-idac workspace init reversing-workspace
-```
-
-That creates workspace-local `.claude/` and `.codex/` config, agent guidance files,
-prompt templates, and a git-backed directory layout for RE work. Nexus discovery and
-execution are local to the host; the generated workspace allows the local access
-needed by `idac`. Install the Agent Plugin in the client separately; workspace
-initialization does not copy the skill or its references.
-
-Claude and Codex share `AGENTS.md` directly; the workspace does not generate a
-separate `CLAUDE.md`.
-
-To customize the generated files, see the templates under [src/idac/workspace_template/default](src/idac/workspace_template/default).
+When upgrading from 0.20.0, close any remaining hosted sessions with the
+[legacy host migration helper](plugins/idac/skills/idac/references/targets-and-backends.md#upgrading-hosted-sessions-from-0200)
+before reopening their databases.
 
 ## Usage
 
-Use `idac <command> --help` for one subcommand and `idac --full-help` for the complete CLI surface. Command grammar, workflow, and IDA reference material ships with the plugin's skill and is loaded by agents that have it installed.
+Use `idac <command> --help` for one subcommand and `idac --full-help` for the complete CLI surface.
 
-### Command families
-
-| Family | Commands |
-|--------|----------|
-| Discovery | `doctor`, `targets list`, `database show`, `segment list`, `bookmark list/show`, `comment show` |
-| Functions | `function list`, `metadata`, `frame`, `stackvars`, `callees`, `callers`, `prototype`, `locals` |
-| Decompilation | `decompile`, `decompilemany`, `disasm`, `disasm --start/--end`, `ctree` |
-| Search | `search bytes`, `search strings`, `xrefs`, `imports` |
-| Types | `type list`, `show`, `deps`, `check`, `declare`, `type struct list/show/field`, `type enum list/show/member`, `type class vtable` |
-| Classes | `type class list`, `show`, `hierarchy`, `fields`, `candidates` |
-| Mutations | `misc rename`, `comment set/delete`, `bookmark add/set/delete`, `function prototype set`, `function locals update/rename/retype/apply`, `type struct field set/rename/delete`, `type enum member set/rename/delete` |
-| Batch | `batch`, `batch --lint`, `preview` |
-| IDAPython | `py exec` |
-| Workspace | `workspace init` |
-| Persistent Linux target | `database open`, `targets list --json`, `database close` |
-| Maintenance | `misc reanalyze`, `database save`, `setup gui` |
+Spell long options in full. Use `--` before a positional value that starts with
+a dash, for example `idac function list -- -helper`.
 
 ### Output
 
 Most read commands default to `--format text`. Use `--format json` (or `-j`) or `--format jsonl` when parsing, and `-o/--out <path>` for large results. With `--out`, `stdout` stays empty and a short `stderr` summary reports the artifact path and result counts. Matching is case-sensitive by default; `--regex` treats the filter as a regular expression and `-i` makes it case-insensitive. `search bytes` and `search strings` require both `--timeout` and `--segment`.
 
 ## Highlights
-
-A few of the commands that make `idac` worth reaching for. Install the plugin for the full command and workflow reference.
 
 ### Preview a mutation before committing
 
@@ -328,7 +298,7 @@ idac decompilemany --functions-file "funcs.txt" --out-dir "decomp-exact/"
 # Or use --out-file for one combined text file without a manifest.
 ```
 
-Pass `--f5` after type or prototype changes so each function reflects the latest state. With `--out-dir`, the manifest records each function's `name`, exact `address`, and artifact paths.
+Pass `--f5` after type or prototype changes so each function reflects the latest state. With `--out-dir`, the manifest records each function's `name`, exact `address`, and artifact paths. The manifest and every generated artifact must resolve to distinct output paths.
 
 If you also write the command summary with `--out`, choose a different path from
 the combined pseudocode file or any generated directory artifact.
@@ -369,8 +339,15 @@ function locals rename "0x100000000" 5 --new-name header_size
 function locals rename "0x100000000" 6 --new-name record_type
 ```
 
-Mutating batches require `--out` so the result log is preserved before any change runs. `batch --lint` parses child commands, resolves relative input paths, rejects unsupported batch commands, and warns on risky local selectors before execution. Setup commands are intentionally rejected from `batch`; `misc reanalyze` is batch-safe and belongs between type/prototype changes and local cleanup.
-Before dispatching the first command, `batch` writes a `pending` journal and checkpoints it after every line. It closes the shared Nexus session before replacing that journal with a terminal `ok`, `failed`, or `interrupted` record; Ctrl-C returns 130 without discarding the lifecycle record. Mutating child commands cannot set their own `--out`—the wrapper artifact is the mutation log—while read-only children may still write separate artifacts.
+Mutating batches require `--out` so the result log is preserved before any change runs. `batch --lint` parses child commands, resolves relative input paths, rejects unsupported batch commands, and warns on risky local selectors before execution. Lint reads regular files so it can check inputs without waiting for pipe writers. Setup commands are intentionally rejected from `batch`; `misc reanalyze` is batch-safe and belongs between type/prototype changes and local cleanup.
+
+Batch parses the entire file before opening a target or writing its journal.
+If any line has invalid syntax, both lint and execution report the affected line
+numbers on stderr and stop. Once execution starts, `--fail-fast` controls
+whether a failed command stops later lines.
+Before dispatching the first command, `batch` writes a `pending` journal and checkpoints it after every line. It closes the shared Nexus session before replacing that journal with a terminal `ok`, `failed`, or `interrupted` record. Cancellation stops later commands. The journal identifies the interrupted stage and reports persistence as `unconfirmed` if session close failed. Ctrl-C returns 130. If publishing the terminal journal raises an I/O error or is interrupted, the batch tries once to record that failure. Only the journal write is repeated. If that write also fails, the CLI reports that the journal may be stale. A directory sync can fail after a terminal record has already become visible.
+
+Mutating child commands use the wrapper artifact for their mutation log. Read-only children may also write a separate artifact with `--out`.
 
 Child output paths cannot replace existing input files referenced by any batch
 line. A read-only child can generate a new file for a later child to consume when
@@ -411,31 +388,14 @@ mutating for saving and cannot be previewed.
 
 ## Agent plugin
 
-The [Agent Plugins v1](https://agent-plugins.org/) package in
-[plugins/idac](plugins/idac) teaches compatible agents to prefer `idac` commands over
-ad hoc shell or raw IDAPython for RE work. The repository catalog at
-[.agents/plugins/marketplace.json](.agents/plugins/marketplace.json) points directly to
-that package; [plugins/idac/plugin.json](plugins/idac/plugin.json) is its manifest and
-[plugins/idac/skills/idac](plugins/idac/skills/idac) contains its `idac` skill. The
-plugin is not included in the `idac` Python package.
-
-Install it through an Agent Plugins-compatible client. With Codex:
+The [idac Agent Plugin](plugins/idac) ships the idac skill for operating the CLI
+and working with IDA databases. Install it separately from the Python package.
+With Codex, run:
 
 ```bash
 codex plugin marketplace add trailofbits/idac
 codex plugin add idac@idac
 ```
-
-Once installed, the skill loads automatically when relevant. The repository contains
-one canonical plugin package, with no client-specific compatibility package or manual
-skill-link fallback.
-
-Run `idac doctor` after updating the CLI or plugin to check that their versions match.
-It reads the installed plugin inventories through `codex plugin list --json` and
-`claude plugin list --json` when those clients are available on `PATH`. Version
-mismatches are warnings; the Agent Plugin is optional and does not affect CLI health.
-
-For a ready-to-fill task prompt covering anything from a light analysis pass to class-family recovery, run `idac workspace init <dir>` to scaffold a workspace containing `prompts/recovery-pass.md`.
 
 ## Development
 
@@ -453,8 +413,9 @@ To put an `idac` on your PATH that tracks your checkout, install it as editable:
 uv tool install -e .
 ```
 
-See [docs/development.md](docs/development.md) for fixture regeneration, Nexus
-integration tests, and local tooling details.
+Run `make` to list integration checks and fixture build targets. On NixOS, enter
+`nix develop` for native test dependencies. The [TLA+ lifecycle model](docs/lifecycle/README.md)
+includes a TLC runner and identifies the corresponding Python tests.
 
 ## Credits
 

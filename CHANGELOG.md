@@ -1,11 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Removed `workspace init`. Use your existing workspace and the workflow templates in the idac Agent Plugin.
+- On Linux, `database open` now stays in the foreground. Update scripts that capture its output with command substitution to keep `idac database open PATH --json` running in a separate session and read the `record_id` from its READY output. Use `--instance RECORD_ID` for subsequent commands and `idac database close --instance RECORD_ID` to finish.
+- Discard retries have a deadline. If discard remains unconfirmed, the CLI identifies the worker and database for recovery.
+- Failed mutation rollback now triggers recovery before any further save. The legacy close helper accepts a confirmed discard after another client checkpoints the database while the worker is still shared.
+- Offline batch lint can write its journal before Nexus initialization. It warns when a decompilation may reuse pseudocode cached before a type or analysis change.
+- Class vtable inspection with `--runtime` can read a known binary table before its type is recovered. Type checks accept function-pointer parameters named `session` on databases where IDA resolves that name without a local type ordinal.
+
 ## 0.20.0
 
 This release moves live and headless execution to ida-nexus, updates database selection and saving, and distributes agent guidance as a separate plugin.
 
 - Replaced the GUI bridge and headless daemon with ida-nexus, requiring Python 3.11+, IDA Pro 9.4+, `ida-nexus>=0.13.2`, and `ida-domain>=0.5.1`. Use `idac setup gui` to install the matching Nexus GUI component, then restart IDA or load the component and run `idac doctor`.
-- Changed `-c/--context` to accept an existing `.i64` or binary path directly, replacing `db:`, `pid:`, `module:`, and bare module selectors. Paths attach to a matching GUI or reuse or start a headless worker. Use `--instance RECORD_ID` from `targets list --json` for an exact READY instance; omitting selectors requires exactly one READY instance. Legacy `.idb` databases must be converted to `.i64`.
+- Changed `-c/--context` to accept an existing `.i64` or binary path directly, replacing `db:`, `pid:`, `module:`, and bare module selectors. Paths attach to a matching GUI or reuse or start a headless worker. Use `--instance RECORD_ID` from `targets list --json` for an exact READY instance; omitting selectors requires exactly one READY instance. 32-bit `.idb` databases must be converted to `.i64`.
 - Added persistent Linux sessions through `database open` and `database close --instance RECORD_ID`, with serialized commands and `--discard` recovery after uncertain failures. Removed `targets cleanup`; `targets list --json` now returns Nexus records with `record_id` and discovery `state`.
 - Headless opens wait for auto-analysis, workers stay warm for five idle minutes, and successful mutations save automatically, including earlier successful batch steps when a later step fails. GUI saving remains explicit. `database save` checkpoints the selected database and no longer accepts a destination path.
 - Failed previews and interrupted requests discard affected headless workers without saving uncertain state. Target and compatibility errors fail explicitly without retrying on another instance; GUI preview failures require inspecting or undoing in-memory changes before saving.
