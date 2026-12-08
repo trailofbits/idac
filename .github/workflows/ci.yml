@@ -77,7 +77,7 @@ jobs:
       - name: Test the Nix CLI and development shell
         run: |
           nix flake check
-          nix develop --command idac --help
+          nix develop --command uv run --locked idac --help
 
   test:
     name: Test (IDA ${{ matrix.ida-version }})
@@ -159,5 +159,4 @@ jobs:
         run: |
           nix flake check
           make test-package
-          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/idac-nix-venv" nix develop --command \
-            uv run --locked --python 3.12 pytest -q tests/test_cli_numbers.py
+          nix develop --command uv run --locked pytest -q tests/test_cli_numbers.py

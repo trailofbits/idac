@@ -17,25 +17,22 @@ all:
 	@echo "IDA_IDAT=... make fixtures   Rebuild the Mach-O ARM64 fixtures on Apple Silicon"
 
 dev:
-	uv sync --group dev
+	uv run --group dev idac --version
 
 run:
 	uv run idac $(ARGS)
 
 lint:
-	uv sync --group lint
-	uv run ruff format --check
-	uv run ruff check
-	uv run ty check
+	uv run --group lint ruff format --check
+	uv run --group lint ruff check
+	uv run --group lint ty check
 
 format:
-	uv sync --group lint
-	uv run ruff format
-	uv run ruff check --fix
+	uv run --group lint ruff format
+	uv run --group lint ruff check --fix
 
 test:
-	uv sync --group test
-	uv run pytest -q $(T) $(TEST_ARGS)
+	uv run --group test pytest -q $(T) $(TEST_ARGS)
 
 test-unit:
 	uv run pytest -q -m "not requires_ida"

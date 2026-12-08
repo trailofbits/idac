@@ -415,7 +415,8 @@ uv tool install -e .
 ```
 
 Run `make` to list integration checks and fixture build targets. On Linux or Apple
-Silicon macOS, enter `nix develop` for Python, uv, and the packaged CLI. The [TLA+ lifecycle model](docs/lifecycle/README.md)
+Silicon macOS, enter `nix develop` to work with an editable install and the
+development dependencies from `uv.lock`. The [TLA+ lifecycle model](docs/lifecycle/README.md)
 includes a TLC runner and identifies the corresponding Python tests.
 
 ## Credits

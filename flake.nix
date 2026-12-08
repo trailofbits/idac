@@ -12,34 +12,48 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.pyproject-nix.follows = "pyproject-nix";
     };
+    pyproject-build-systems = {
+      url = "github:pyproject-nix/build-system-pkgs";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.uv2nix.follows = "uv2nix";
+    };
   };
 
-  outputs = { self, nixpkgs, pyproject-nix, uv2nix }:
+  outputs = { self, nixpkgs, pyproject-nix, uv2nix, pyproject-build-systems }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
       workspaceOverlay = workspace.mkPyprojectOverlay { sourcePreference = "wheel"; };
+      editableOverlay = workspace.mkEditablePyprojectOverlay { root = "$REPO_ROOT"; };
+      pythonSets = forAllSystems (pkgs:
+        let
+          python = pkgs.python312;
+        in
+          (pkgs.callPackage pyproject-nix.build.packages { inherit python; }).overrideScope (
+            pkgs.lib.composeManyExtensions [
+              pyproject-build-systems.overlays.wheel
+              workspaceOverlay
+              (_final: prev: pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+                idapro = prev.idapro.overrideAttrs (old: {
+                  # libidalib is supplied by the user's IDA installation. Load its C++
+                  # runtime here so the dependency is local to processes that import idapro.
+                  postInstall = (old.postInstall or "") + ''
+                    substituteInPlace "$out/${python.sitePackages}/idapro/__init__.py" \
+                      --replace-fail '        libida = ctypes.CDLL(idalib_path, mode=ctypes.RTLD_GLOBAL)' \
+                      '        ctypes.CDLL("${pkgs.stdenv.cc.cc.lib}/lib/libstdc++.so.6", mode=ctypes.RTLD_GLOBAL)
+                            libida = ctypes.CDLL(idalib_path, mode=ctypes.RTLD_GLOBAL)'
+                  '';
+                });
+              })
+            ]
+          ));
     in
     {
       packages = forAllSystems (pkgs:
         let
-          python = pkgs.python312;
-          pythonSet = (pkgs.callPackage pyproject-nix.build.packages { inherit python; }).overrideScope (
-            pkgs.lib.composeExtensions workspaceOverlay (_final: prev: pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              idapro = prev.idapro.overrideAttrs (old: {
-                # libidalib is supplied by the user's IDA installation. Load its C++
-                # runtime here so the dependency is local to processes that import idapro.
-                postInstall = (old.postInstall or "") + ''
-                  substituteInPlace "$out/${python.sitePackages}/idapro/__init__.py" \
-                    --replace-fail '        libida = ctypes.CDLL(idalib_path, mode=ctypes.RTLD_GLOBAL)' \
-                    '        ctypes.CDLL("${pkgs.stdenv.cc.cc.lib}/lib/libstdc++.so.6", mode=ctypes.RTLD_GLOBAL)
-                          libida = ctypes.CDLL(idalib_path, mode=ctypes.RTLD_GLOBAL)'
-                '';
-              });
-            })
-          );
-
+          pythonSet = pythonSets.${pkgs.stdenv.hostPlatform.system};
           # Nexus finds its worker in sysconfig's scripts directory, and idac
           # invokes HCLI with sys.executable. Both need the same interpreter.
           runtime = pythonSet.mkVirtualEnv "idac-env" { idac = [ ]; };
@@ -73,18 +87,20 @@
 
       devShells = forAllSystems (pkgs:
         let
-          # uv installs Linux wheels for the build backend and verification tools.
-          # Give just uv and its children the ELF loader and C++ runtime they need.
-          uv = if pkgs.stdenv.hostPlatform.isLinux then
-            pkgs.buildFHSEnv {
-              name = "uv";
-              targetPkgs = p: [ p.stdenv.cc.cc.lib ];
-              runScript = "${pkgs.uv}/bin/uv";
-            }
-          else pkgs.uv;
+          pythonSet = pythonSets.${pkgs.stdenv.hostPlatform.system}.overrideScope editableOverlay;
+          devEnv = pythonSet.mkVirtualEnv "idac-dev-env" { idac = [ "dev" ]; };
         in {
           default = pkgs.mkShell {
-            packages = [ pkgs.python312 uv self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+            packages = [ devEnv pkgs.uv ];
+            env = {
+              UV_NO_SYNC = "1";
+              UV_PROJECT_ENVIRONMENT = "${devEnv}";
+              UV_PYTHON_DOWNLOADS = "never";
+            };
+            shellHook = ''
+              unset PYTHONPATH
+              export REPO_ROOT="$(git rev-parse --show-toplevel)"
+            '';
           };
         });
     };
