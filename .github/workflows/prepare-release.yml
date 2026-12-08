@@ -61,71 +61,50 @@ jobs:
           echo "RELEASE_VERSION=$release_version" >> "$GITHUB_ENV"
           echo "PREVIOUS_TAG=$(printf '%s\n' "$release_tags" | sort -V | tail -1)" >> "$GITHUB_ENV"
 
+      - name: Stage the prepared versions
+        run: |
+          git add pyproject.toml uv.lock plugins/idac/plugin.json
+          echo "PREPARED_TREE=$(git write-tree)" >> "$GITHUB_ENV"
+
       - name: Write changelog entry
         uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
         with:
           openai-api-key: ${{ secrets.OPENAI_CODEX_API_KEY }}
           permission-profile: ":workspace"
           prompt: |
-            Write the CHANGELOG.md entry for idac ${{ env.RELEASE_VERSION }}.
-            Publishing the release copies this section verbatim into the
-            GitHub release notes, so it is what users read first.
+            Write the body of the idac ${{ env.RELEASE_VERSION }} release notes to release-body.tmp.
+            Review the Unreleased entry and first-parent history since ${{ env.PREVIOUS_TAG }}.
+            Summarize what users will notice in one sentence and short bullets. Include a
+            dependency change only if it fixes a vulnerability or changes user-visible behavior.
+            Omit internal changes, PR numbers and commit hashes. A summary alone is sufficient.
 
-            Review the history since the previous release:
-            `git log --first-parent ${{ env.PREVIOUS_TAG }}..HEAD`, using
-            `git show` on individual commits for detail.
-
-            Only changes someone installing idac would notice belong in the
-            entry: commands, flags, output, behavior and bug fixes, ida-nexus
-            target and database behavior, packaging, and the bundled skill,
-            docs, and workspace templates. Mention runtime dependency changes
-            only when they fix a vulnerability or change behavior.
-
-            Leave everything else out, even when it dominates the history:
-            CI and GitHub Actions workflows, release tooling, repo-internal
-            docs like AGENTS.md, test-only changes, fixtures, lint and build
-            tooling bumps, and internal refactoring. A release whose history
-            is entirely such changes gets a short entry saying only what
-            users see, or no bullets at all rather than invented ones.
-
-            Then update CHANGELOG.md: if an "## Unreleased" section exists,
-            rename it to "## ${{ env.RELEASE_VERSION }}" and fold in any
-            qualifying changes it does not already cover; otherwise insert
-            that section directly under "# Changelog".
-
-            Match the style of the existing entries: a one-sentence summary of
-            the release theme, then short bullets in the user's language, no
-            PR numbers or commit hashes. Do not modify already-released
-            sections or any other file.
-
-      - name: Create release branch
+      - name: Create release commit
         id: commit
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          release_branch="release/v$RELEASE_VERSION"
-
-          if git ls-remote --exit-code origin "refs/heads/$release_branch" >/dev/null; then
-            echo "$release_branch already exists; delete it before preparing this release again" >&2
-            exit 1
-          fi
-
-          if ! grep -qxF "## $RELEASE_VERSION" CHANGELOG.md; then
-            echo "CHANGELOG.md has no section for $RELEASE_VERSION" >&2
-            exit 1
-          fi
+          test "$(git write-tree)" = "$PREPARED_TREE"
+          git diff --exit-code
+          /usr/bin/python3 -I .github/scripts/insert_release_notes.py "$RELEASE_VERSION" release-body.tmp
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml uv.lock CHANGELOG.md plugins/idac/plugin.json
+          git add CHANGELOG.md
           git commit -m "Prepare release v$RELEASE_VERSION"
 
-          release_commit=$(git rev-parse HEAD)
-          gh auth setup-git
-          git push origin "HEAD:refs/heads/$release_branch"
+          echo "branch=release/v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-          echo "branch=$release_branch" >> "$GITHUB_OUTPUT"
-          echo "commit=$release_commit" >> "$GITHUB_OUTPUT"
+      - name: Push release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ steps.commit.outputs.branch }}
+          RELEASE_COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          gh auth setup-git
+          if git ls-remote --exit-code origin "refs/heads/$RELEASE_BRANCH" >/dev/null; then
+            echo "$RELEASE_BRANCH already exists; delete it before preparing this release again" >&2
+            exit 1
+          fi
+          git push origin "$RELEASE_COMMIT:refs/heads/$RELEASE_BRANCH"
 
       - name: Open release pull request
         id: pr
