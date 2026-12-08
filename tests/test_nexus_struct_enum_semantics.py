@@ -170,24 +170,28 @@ def test_enum_member_mutations_preview_then_persist_round_trip(
 
     assert isinstance(declared, dict)
     assert declared["success"] is True
-    assert _member_names(before) == {"CLI_ENUM_A"}
+
+    def member_values(payload):
+        return {member["name"]: member["value"] for member in payload["members"]}
+
+    assert member_values(before) == {"CLI_ENUM_A": 0}
 
     _assert_preview_result(set_result, before)
-    assert _member_names(set_result["preview"]["after"]) == {"CLI_ENUM_A", "CLI_ENUM_B"}
-    assert _member_names(set_result["persisted"]) == {"CLI_ENUM_A", "CLI_ENUM_B"}
-    assert _member_names(set_result["after_persist"]) == {"CLI_ENUM_A", "CLI_ENUM_B"}
+    assert member_values(set_result["preview"]["after"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_B": 1}
+    assert member_values(set_result["persisted"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_B": 1}
+    assert member_values(set_result["after_persist"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_B": 1}
 
     _assert_preview_result(rename_result, set_result["after_persist"])
-    assert _member_names(rename_result["preview"]["after"]) == {"CLI_ENUM_A", "CLI_ENUM_ALT"}
-    assert _member_names(rename_result["after_preview"]) == {"CLI_ENUM_A", "CLI_ENUM_B"}
-    assert _member_names(rename_result["persisted"]) == {"CLI_ENUM_A", "CLI_ENUM_ALT"}
-    assert _member_names(rename_result["after_persist"]) == {"CLI_ENUM_A", "CLI_ENUM_ALT"}
+    assert member_values(rename_result["preview"]["after"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_ALT": 1}
+    assert member_values(rename_result["after_preview"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_B": 1}
+    assert member_values(rename_result["persisted"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_ALT": 1}
+    assert member_values(rename_result["after_persist"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_ALT": 1}
 
     _assert_preview_result(delete_result, rename_result["after_persist"])
-    assert _member_names(delete_result["preview"]["after"]) == {"CLI_ENUM_A"}
-    assert _member_names(delete_result["after_preview"]) == {"CLI_ENUM_A", "CLI_ENUM_ALT"}
-    assert _member_names(delete_result["persisted"]) == {"CLI_ENUM_A"}
-    assert _member_names(delete_result["after_persist"]) == {"CLI_ENUM_A"}
+    assert member_values(delete_result["preview"]["after"]) == {"CLI_ENUM_A": 0}
+    assert member_values(delete_result["after_preview"]) == {"CLI_ENUM_A": 0, "CLI_ENUM_ALT": 1}
+    assert member_values(delete_result["persisted"]) == {"CLI_ENUM_A": 0}
+    assert member_values(delete_result["after_persist"]) == {"CLI_ENUM_A": 0}
 
 
 def test_union_field_set_updates_by_name_and_preserves_other_members(

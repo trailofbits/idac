@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tests.helpers import run_nexus_json
 
 
@@ -127,7 +129,9 @@ def test_nexus_function_callees_and_xrefs(
     ]
 
 
-def test_nexus_search_bytes_supports_ida_hex_pattern(
+@pytest.mark.parametrize("pattern", ["74 69 6e 79", "74 ? 6e 79"], ids=["hex", "wildcard"])
+def test_nexus_search_bytes_supports_ida_patterns(
+    pattern: str,
     idac_cmd: list[str],
     idac_env: dict[str, str],
     copy_database,
@@ -139,7 +143,7 @@ def test_nexus_search_bytes_supports_ida_hex_pattern(
         copy_database(tiny_database),
         "search",
         "bytes",
-        "74 69 6e 79",
+        pattern,
         "--segment",
         "__cstring",
         "--timeout",
@@ -147,32 +151,7 @@ def test_nexus_search_bytes_supports_ida_hex_pattern(
     )
 
     assert isinstance(payload, dict)
-    assert payload["pattern"] == "74 69 6e 79"
-    assert payload["truncated"] is False
-    assert payload["results"] == [{"address": "0x1000004dc"}]
-
-
-def test_nexus_search_bytes_supports_ida_wildcards(
-    idac_cmd: list[str],
-    idac_env: dict[str, str],
-    copy_database,
-    tiny_database: Path,
-) -> None:
-    payload = run_nexus_json(
-        idac_cmd,
-        idac_env,
-        copy_database(tiny_database),
-        "search",
-        "bytes",
-        "74 ? 6e 79",
-        "--segment",
-        "__cstring",
-        "--timeout",
-        "10",
-    )
-
-    assert isinstance(payload, dict)
-    assert payload["pattern"] == "74 ? 6e 79"
+    assert payload["pattern"] == pattern
     assert payload["truncated"] is False
     assert payload["results"] == [{"address": "0x1000004dc"}]
 

@@ -19,7 +19,7 @@ Complete this setup before **any database read or edit**, including metadata and
 function lists. Opening via `-c/--context` inside a per-command sandbox can leave
 the database unclean when the command exits; repeated opens create crash backups.
 
-1. Run `idac database open PATH --json` outside the command sandbox. In Codex,
+1. Run `idac database open PATH --json` as a foreground tool session outside the command sandbox. In Codex,
    check both `$CODEX_HOME/rules/` (default `~/.codex/rules/`) and repository
    `.codex/rules/`: absence of repository rules does not imply absence of global
    rules. Inspect the rules in their own tool call. With a trusted allow rule,
@@ -41,6 +41,8 @@ the database unclean when the command exits; repeated opens create crash backups
 
 Read [hosted sessions](references/targets-and-backends.md#shared-hosted-sessions-linux)
 for coordination, recovery, and startup when neither approval route is available.
+When upgrading from idac 0.20.0 with a hosted session still open, follow
+[the upgrade procedure](references/targets-and-backends.md#upgrading-hosted-sessions-from-0200).
 
 ## Operating defaults
 
@@ -113,11 +115,9 @@ for a bounded address range.
 
 ## Artifacts and completion
 
-Use the user's existing artifact locations and workspace conventions. When a
-recovery workspace is requested or useful for sustained work, `idac workspace init`
-provides headers, audit notes, and temporary artifact directories; follow its
-installed conventions. Keep existing audit logs append-only. Optional
-[templates](references/templates/README.md) cover prototype and local-edit passes.
+Use the user's existing artifact locations and workspace conventions. Keep
+existing audit logs append-only. Use the [workflow templates](references/templates/README.md)
+for prototype and local-edit passes.
 
 For analysis, ground findings in function names or addresses and state unresolved
 uncertainty. For edits, verify the affected database state and fresh pseudocode

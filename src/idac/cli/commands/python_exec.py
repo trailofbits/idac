@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import argparse
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
-from ..argparse_utils import add_command, add_context_options, add_output_options
+import click
+
+from ..command import Action, Command, Invocation, add_group, read_input_text
 from ..errors import CliUserError
 from ..result import CommandResult
-from .common import command_result
 
 _CONVENIENCE_MODULES = (
     "idaapi",
@@ -63,59 +64,61 @@ else:
 """
 
 
-def _exec(args: argparse.Namespace) -> CommandResult:
-    filename = "<idac py exec>"
-    if args.code is not None:
-        code = str(args.code)
-    elif args.stdin:
-        code = sys.stdin.read()
-    else:
-        path = Path(args.script)
-        if not path.is_file():
-            raise CliUserError(f"script file not found: {path}")
-        path = path.resolve()
-        filename = str(path)
-        code = path.read_text(encoding="utf-8")
-    if not code.strip():
-        raise CliUserError("Python input must not be empty")
+@dataclass(frozen=True)
+class PythonSource:
+    code: str
+    filename: str = "<idac py exec>"
 
-    session = getattr(args, "_nexus_session", None)
+    def __post_init__(self) -> None:
+        if not self.code.strip():
+            raise CliUserError("Python input must not be empty")
+
+
+def _python_source(args: Invocation) -> PythonSource | None:
+    if args.params["stdin"]:
+        return None  # Lint must leave stdin for execution.
+    if args.params["code"] is not None:
+        return PythonSource(args.params["code"])
+    path: Path = args.params["script"]
+    return PythonSource(read_input_text(path, require_regular=True), str(path.resolve()))
+
+
+def _validate_result(value: object) -> None:
+    if not isinstance(value, dict) or "result" not in value or not isinstance(value.get("result_repr"), str):
+        raise CliUserError("Nexus returned an invalid Python result")
+
+
+def _exec(args: Invocation, source: PythonSource | None) -> CommandResult:
+    if source is None:
+        source = PythonSource(sys.stdin.read())
+    session = args.session
     if session is None:
         raise CliUserError("py exec requires a Nexus context")
     execution = session.execute_python(
-        _nexus_python_source(code, filename),
-        filename=filename,
+        _nexus_python_source(source.code, source.filename),
+        filename=source.filename,
         operation_label="idac: py exec",
+        validate_result=_validate_result,
     )
-    value = execution.get("result")
-    if not isinstance(value, dict):
-        raise CliUserError("Nexus returned an invalid Python result")
-    value = dict(value)
-    value["stdout"] = str(execution.get("stdout") or "")
-    value["stderr"] = str(execution.get("stderr") or "")
-    return command_result("python_exec", value)
-
-
-def register(
-    root_parser: argparse.ArgumentParser, subparsers: argparse._SubParsersAction[argparse.ArgumentParser]
-) -> None:
-    parser = add_command(root_parser, subparsers, "py", help_text="Execute stateless Python through ida-nexus")
-    py_subparsers = parser.add_subparsers(dest="py_command")
-
-    child = add_command(parser, py_subparsers, "exec", help_text="Execute Python code")
-    add_context_options(child)
-    add_output_options(child, default_format="text")
-    mode = child.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--code", help="Execute inline Python code")
-    mode.add_argument("--stdin", action="store_true", help="Read Python code from stdin")
-    mode.add_argument("--script", type=Path, help="Read Python code from this local file")
-    child.set_defaults(
-        run=_exec,
-        allow_batch=True,
-        allow_preview=False,
-        _mutating_command=True,
-        _input_path_attrs=("script",),
+    return CommandResult(
+        "python_exec", {**execution["result"], "stdout": execution["stdout"], "stderr": execution["stderr"]}
     )
 
 
-__all__ = ["register"]
+def register(root: click.Group) -> None:
+    py_group = add_group(root, "py", "Execute stateless Python through ida-nexus")
+    py_group.add_command(
+        Command(
+            "exec",
+            "Execute Python code",
+            Action(_python_source, _exec),
+            allow_preview=False,
+            mutating=True,
+            require_one=(("code", "stdin", "script"),),
+            params=[
+                click.Option(["--code"], help="Execute inline Python code"),
+                click.Option(["--stdin"], is_flag=True, help="Read Python code from stdin"),
+                click.Option(["--script"], type=Path, help="Read Python code from a regular local file"),
+            ],
+        )
+    )

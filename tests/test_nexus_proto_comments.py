@@ -111,6 +111,10 @@ def test_function_comment_repeatable_round_trip(
     assert shown["repeatable"] is True
     assert shown["comment"] == "function banner"
     assert deleted["comment"] is None
+    shutdown_nexus_worker_without_save(database, idac_env)
+    assert run_nexus_json(
+        idac_cmd, idac_env, database, "comment", "show", "main", "--scope", "function", "--repeatable"
+    ) == {"address": "0x100000460", "scope": "function", "repeatable": True, "comment": None}
 
 
 def test_anterior_comment_preview_then_persist(

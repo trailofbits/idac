@@ -4,7 +4,7 @@ Read this when choosing a live GUI or headless context, opening a binary, or res
 Nexus discovery state.
 
 Every `idac` operation uses the public ida-nexus API. The supported stack is Python
-3.11+, IDA 9.4+, `ida-nexus>=0.13.2`, and `ida-domain>=0.5.1`.
+3.11+, IDA 9.4+, `ida-nexus>=0.14.2`, and `ida-domain>=0.6.0`.
 There is no alternate execution path when discovery, startup, analysis, or execution
 fails.
 
@@ -94,29 +94,33 @@ including commands that require an explicit timeout.
 - A successful headless mutation is checkpointed before the next remote request or
   before the lease is released. If a later batch step fails or is interrupted,
   earlier successful mutations remain on disk.
-- A successful preview is undone and does not mark the database dirty. If preview
-  execution or rollback raises, idac poisons the shared session and shuts down the
-  headless worker with `save=False`; it never saves uncertain preview-only state.
+- A successful mutation preview restores the database. A failed mutation preview
+  requires headless recovery. Standalone sessions attempt discard and hosted
+  sessions enter `recovery_required`.
 - Live GUI mutations stay in the current IDA session without an automatic save. Run
   `idac database save --instance "<record-id>"` or select its path explicitly when a
   checkpoint is desired.
-- A failed GUI preview or interrupted GUI request cannot be discarded by terminating
-  the desktop session. idac releases without saving and reports that the in-memory
-  state is uncertain; inspect or undo it in IDA before an explicit save.
-- A timeout or disconnect is reported without retrying an operation whose outcome may
-  be uncertain.
-- A failed headless save is never retried, including by the worker's later idle
-  shutdown. idac poisons and discards that worker; because the failure may have arrived
-  after disk I/O, reread the database from a fresh worker before deciding what persisted.
-- Ctrl-C exits 130 without a traceback. When it interrupts an in-flight headless
-  request, idac discards and retires that uncertain worker before returning; rerun the
-  command deliberately if the interrupted change is still wanted. Cleanup stays on the
-  exact worker and may wait through transient lease-release state; it never reruns the
-  interrupted operation or selects another target.
+- After a failed GUI mutation preview or interrupted GUI mutation, idac releases
+  without saving and reports that the in-memory state is uncertain. Inspect or
+  undo the changes in IDA before an explicit save.
+- If a mutation reply is missing or unusable, or IDA reports that rollback failed,
+  headless sessions require recovery.
+  Standalone sessions attempt discard and hosted sessions enter `recovery_required`.
+  In a GUI session, inspect the in-memory database before saving.
+- A failed headless save requires recovery. The save may have reached disk before
+  the failure, so reread the database from a fresh worker after confirming the
+  original worker has closed.
+- Ctrl-C exits 130 without a traceback. For an interrupted headless mutation, idac
+  attempts discard on the exact worker with a confirmation deadline. The provider
+  uses its own socket timeout, so an in-flight call may return after that deadline.
+  Late confirmation is retained for recovery and reported as a timeout. The diagnostic
+  identifies the worker if discard remains unconfirmed. Confirming a discard after
+  a lost reply requires a matching fingerprint from an existing packed database.
 - A failed or interrupted mutating operation, including arbitrary `py exec`, may have
-  changed IDA before the error arrived. idac does not retry it. Remote failures such as
-  a Nexus timeout are checkpointed once for headless sessions; a local Ctrl-C follows
-  the discard rule above. Reread the affected state before continuing.
+  changed IDA before the error arrived. idac does not retry it. Settled remote
+  failures such as a Nexus timeout can be checkpointed for headless sessions.
+  Failed rollback and local Ctrl-C follow the recovery rules above. Reread the
+  affected state before continuing.
 
 ## Shared hosted sessions (Linux)
 
@@ -125,8 +129,8 @@ when the agent runner kills child processes at the end of each tool call. Even a
 read-only `-c PATH` command may launch a worker. `nohup`, `&`, and a new process
 session do not establish a lifetime outside a Linux command sandbox.
 
-1. Run `idac database open /path/to/database.i64 --json` **outside** the command
-   sandbox. In Codex, first check existing trusted rules in `~/.codex/rules/`
+1. Keep `idac database open /path/to/database.i64 --json` running in a foreground
+   tool session **outside** the command sandbox. In Codex, first check existing trusted rules in `~/.codex/rules/`
    (or `$CODEX_HOME/rules/`) and the project's trusted `.codex/rules/` layer.
    An `allow` rule matching `idac database open` already authorizes execution
    outside the sandbox. Invoke that exact prefix directly as a standalone command,
@@ -152,12 +156,13 @@ session do not establish a lifetime outside a Linux command sandbox.
    directory access are available.
 4. On completion, run `idac database close --instance RECORD_ID --json`. It waits for the active
    idac command, checkpoints the database, and waits for database ownership to
-   be released. Keep the host running while any agent still needs the session.
+   be released. If the host discarded the database during shutdown, this command
+   reports that it did not obtain a shutdown checkpoint. Keep the host running while
+   any agent still needs the session.
 
-The host pins its worker with an active lease, so five-minute idle expiry does
-not apply until the owner releases it. `database open` reuses an existing healthy
-idac host, but refuses to adopt another worker: an external attachment cannot
-relocate a worker created inside a sandbox.
+The owner closes after five idle minutes by default. Active idac commands renew
+the idle timer when they finish. Set a different interval with `--idle-timeout`.
+Attach to an existing host with its exact record ID.
 
 Hosted idac commands serialize the **whole command**, including batch children,
 checkpointing, and finalization. Agents can submit commands concurrently; each
@@ -166,24 +171,44 @@ for a sequence of related reads and edits that must not interleave. This
 coordination applies to cooperating idac clients using the same state directory;
 raw Nexus clients and GUI activity do not participate in the idac command lock.
 
-A failed preview, interrupted request, failed save, or abandoned client marks
-the host `recovery_required`. Subsequent idac database operations, including saves,
-are blocked. Inspect `targets list --json`, preserve diagnostic artifacts, and stop with
+A failed mutation preview, interrupted mutation, lost mutation reply, failed save,
+or abandoned client marks the host `recovery_required`. After an interrupted
+read-only request, successful cleanup returns the host to `ready`.
+
+The `recovery_required` state blocks subsequent idac database operations, including
+saves. Inspect `targets list --json`, preserve diagnostic artifacts, and stop with
 `idac database close --instance RECORD_ID --discard --json` to close without saving uncertain state.
 Earlier acknowledged checkpoints remain on disk. Start a fresh host outside the
 sandbox and reread the affected state before continuing. Do not change a failed
 discard into a save or terminate the worker process as a recovery shortcut.
 
-If the host process exits while its worker survives, use the same explicit
+If the host process exits while its worker survives, including before registration
+during startup, use the same explicit
 `database close --instance RECORD_ID --discard --json` command promptly. It
 verifies the exact worker's identity and host token before taking over discard;
 it never saves dead-host state. The worker's ordinary keepalive can expire and
 save in-memory changes, so waiting for idle shutdown is not a discard workflow.
 
 `targets list --json` reads lifecycle state without taking a database lease. Host files
-and `host.log` live under the public Nexus state directory in `idac-hosts/`.
+live under the public Nexus state directory in `idac-hosts/`.
 Host sessions currently require Linux. Skills coordinate the workflow; the
 launcher and command lock enforce these lifecycle rules.
+
+### Upgrading hosted sessions from 0.20.0
+
+Run the [standalone upgrade helper](../scripts/close-legacy-host.py) with Python 3.11+
+and the original owner's `IDA_NEXUS_STATE_DIR` and `IDAUSR`. Run this command from
+the idac skill directory.
+
+```bash
+./scripts/close-legacy-host.py close
+```
+
+If several sessions exist, choose a record from the output with `--instance`.
+Add `--discard` only when you intend to drop unsaved changes. The helper prints
+the command to reopen the database after it closes.
+If the worker's discard reply is lost, the helper requires a matching fingerprint
+of an existing packed database to confirm discard after the worker releases it.
 
 ## Setup and diagnosis
 

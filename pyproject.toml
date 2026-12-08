@@ -10,35 +10,48 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "ida-domain>=0.5.1",
-    "ida-hcli>=0.24.0",
-    "ida-nexus>=0.13.2",
+    "click>=8.5.0",
+    "ida-domain>=0.6.0",
+    "ida-hcli>=0.29.0",
+    "ida-nexus>=0.14.2",
     "packaging",
+    "pydantic>=2.12,<3",
+    "typing-extensions>=4.13",
 ]
 
 [project.scripts]
 idac = "idac.cli:main"
 
 [dependency-groups]
+# Lock the PEP 517 backend for uv2nix builds.
+build = ["uv-build>=0.13.10,<0.14.0"]
 dev = [
     { include-group = "lint" },
     { include-group = "test" },
 ]
 lint = [
-    "ruff>=0.15.22",
-    "ty>=0.0.56",
+    "ruff>=0.17.6",
+    "ty>=1.1.0",
 ]
 test = [
-    "pytest>=9.1.1",
+    "crosshair-tool>=0.0.115",
+    "hypothesis>=6.170.27",
+    "pytest>=9.2.0",
     "pytest-cov>=7.0.0",
 ]
 
 [build-system]
-requires = ["uv_build>=0.11.29,<0.12.0"]
+requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv]
 default-groups = ["dev"]
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.analysis]
+strict-generic-narrowing = true
 
 [tool.ruff]
 line-length = 120
@@ -46,7 +59,12 @@ target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"ida_nexus._registry".msg = "Use public ida_nexus discovery and database-owner APIs."
+"idac.cli.execute.execute_parsed".msg = "Register child-command handlers with CommandWrapper and use its execute_child argument."
+"os.umask".msg = "File creation must respect the process-wide umask. Pass the desired creation mode to the operating system."
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]

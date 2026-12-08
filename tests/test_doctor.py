@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from idac import doctor
+from tests.helpers import assert_runtime_requirements_reported
 
 
 @pytest.fixture(autouse=True)
@@ -137,12 +138,14 @@ def test_doctor_reports_unavailable_local_ida_version(monkeypatch, version) -> N
 
 
 @pytest.mark.parametrize("client", ["codex", "claude"])
-@pytest.mark.parametrize("matching", [True, False])
-def test_doctor_compares_installed_skill_and_cli_versions(agent_client_path: Path, client: str, matching: bool) -> None:
+@pytest.mark.parametrize("version_case", ["matching", "older", "malformed"])
+def test_doctor_compares_installed_skill_and_cli_versions(
+    agent_client_path: Path, client: str, version_case: str
+) -> None:
     executable = agent_client_path / client
     executable.touch(mode=0o755)
     cli_version = _versions("idac")
-    installed = cli_version if matching else "0.1.0"
+    installed = cli_version if version_case == "matching" else "0.1.0" if version_case == "older" else "bad version"
     identity_key = "pluginId" if client == "codex" else "id"
     entries = [
         {identity_key: "other@marketplace", "version": "0.1.0"},
@@ -166,11 +169,11 @@ def test_doctor_compares_installed_skill_and_cli_versions(agent_client_path: Pat
     )
 
     assert result["healthy"] is True
-    assert result["status"] == ("ok" if matching else "warn")
+    assert result["status"] == ("ok" if version_case == "matching" else "warn")
     agent_checks = [item for item in result["checks"] if item["component"] == "agent"]
     assert len(agent_checks) == 1
     check = agent_checks[0]
-    assert check["status"] == ("ok" if matching else "warn")
+    assert check["status"] == ("ok" if version_case == "matching" else "warn")
     assert check["details"]["installed"] == installed
     assert check["details"]["expected"] == cli_version
     assert installed in check["summary"]
@@ -261,9 +264,16 @@ def test_doctor_warns_when_no_database_is_running() -> None:
     [
         (subprocess.CompletedProcess([], 1, '{"plugins":[{"name":"ida-nexus","installed":false}]}', ""), "warn"),
         (subprocess.CompletedProcess([], 1, "", "hcli status failed"), "error"),
+        (subprocess.CompletedProcess([], 0, '{"plugins": true}', ""), "error"),
         (
             subprocess.CompletedProcess(
                 [], 0, '{"plugins":[{"name":"ida-nexus","installed":true,"version":"0.0.1"}]}', ""
+            ),
+            "error",
+        ),
+        (
+            subprocess.CompletedProcess(
+                [], 0, '{"plugins":[{"name":"ida-nexus","installed":true,"version":"bad version"}]}', ""
             ),
             "error",
         ),
@@ -297,9 +307,24 @@ def test_doctor_rejects_old_remote_python_and_ida() -> None:
     assert result["healthy"] is False
     remote = next(item for item in result["checks"] if item["name"] == "remote_environment")
     assert remote["status"] == "error"
-    mismatches = " ".join(remote["details"]["mismatches"])
-    assert "IDA" in mismatches
-    assert "Python" in mismatches
+    assert_runtime_requirements_reported(remote["details"]["mismatches"], {"ida": "9.4", "python": "3.11"})
+
+
+def test_doctor_reports_malformed_remote_dependency_version() -> None:
+    result = doctor.run_doctor(
+        version_getter=_versions,
+        runner=_hcli_success,
+        discover_databases_fn=lambda _timeout: [_discovered()],
+        remote_probe_fn=lambda _instance, _timeout: {
+            **_remote_environment(_instance, _timeout),
+            "ida_nexus": "bad version",
+        },
+    )
+
+    remote = next(item for item in result["checks"] if item["name"] == "remote_environment")
+    assert result["healthy"] is False
+    assert remote["status"] == "error"
+    assert any("ida-nexus" in mismatch for mismatch in remote["details"]["mismatches"])
 
 
 def test_doctor_default_probe_releases_the_remote_database_handle(monkeypatch, tmp_path) -> None:

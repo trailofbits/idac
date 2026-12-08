@@ -38,7 +38,7 @@ env/
 .DS_Store
 Thumbs.db
 
-# Local scratch
+# Local workspace files
 PLAN.md
 .idac/
 

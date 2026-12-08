@@ -59,6 +59,16 @@ def test_nexus_type_check_resolves_header_dependencies_without_importing(
     assert run_nexus_json(idac_cmd, idac_env, database, ["type", "list", "check_"]) == []
 
 
+def test_nexus_type_check_accepts_parameter_name_from_base_til(
+    idac_cmd: list[str], idac_env: dict[str, str], copy_database, handler_hierarchy_database: Path
+) -> None:
+    database = copy_database(handler_hierarchy_database)
+    decl = "struct SessionCallback { int (*compute)(Handler *self, int session, int *status); };"
+    checked = run_nexus_json(idac_cmd, idac_env, database, ["type", "check", "--decl", decl])
+    assert checked["success"] is True
+    assert run_nexus_json(idac_cmd, idac_env, database, ["type", "list", "SessionCallback"]) == []
+
+
 @pytest.mark.parametrize("forward_decl", ["", "struct test_cli_record; "])
 def test_nexus_type_check_resolves_existing_types_and_preserves_them_on_failure(
     idac_cmd: list[str],
@@ -130,6 +140,20 @@ def test_nexus_type_check_deduplicates_shared_dependencies(
     assert checked["errors"] == 0
     assert run_nexus_json(idac_cmd, idac_env, database, ["type", "list", "test_cli"]) == before
     assert run_nexus_json(idac_cmd, idac_env, database, ["type", "list", "check_wrapper"]) == []
+
+
+def test_nexus_type_deps_exports_the_referenced_definition(
+    idac_cmd: list[str], idac_env: dict[str, str], copy_database, tiny_database: Path
+) -> None:
+    database = copy_database(tiny_database)
+    _declare_types(idac_cmd, idac_env, database)
+    export = run_nexus_json(idac_cmd, idac_env, database, ["type", "deps", "test_cli_record"])
+    assert isinstance(export, dict)
+    assert export["dependencies_included"] is True
+    assert export["name"] == "test_cli_record"
+    assert "test_cli_record" in export["decl"]
+    assert "test_cli_mode" in export["decl"]
+    assert "CLI_MODE_A" in export["decl"]
 
 
 def test_nexus_type_show_includes_members(

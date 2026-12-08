@@ -13,7 +13,6 @@ from . import (
     targets,
     top_level,
     type_commands,
-    workspace,
 )
 
 __all__ = [
@@ -31,5 +30,4 @@ __all__ = [
     "targets",
     "top_level",
     "type_commands",
-    "workspace",
 ]

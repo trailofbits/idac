@@ -104,21 +104,15 @@ class FakeRuntime(IdaRuntime):
         vtable_members: list[FakeMember] | None = None,
         runtime_identifier: str | None = None,
     ) -> None:
-        super().__init__()
         code_targets = {ea for ea, name in (names or {}).items() if name.startswith("sub_")}
-        self._mods = {
-            "ida_ida": FakeIdaIda(bits),
-            "ida_bytes": FakeIdaBytes(values or {}, code_targets),
-            "ida_funcs": FakeIdaFuncs(code_targets),
-            "ida_name": FakeIdaName(names or {}),
-            "ida_typeinf": FakeIdaTypeinf(),
-        }
+        self.ida_ida = FakeIdaIda(bits)
+        self.ida_bytes = FakeIdaBytes(values or {}, code_targets)
+        self.ida_funcs = FakeIdaFuncs(code_targets)
+        self.ida_name = FakeIdaName(names or {})
+        self.ida_typeinf = FakeIdaTypeinf()
         self._class_tif = object()
         self._vtable_tif = FakeVtableTif(vtable_members or [])
         self._runtime_identifier = runtime_identifier
-
-    def mod(self, name: str) -> Any:
-        return self._mods[name]
 
     def resolve_address(self, identifier: str) -> int:
         return int(identifier, 0)
@@ -130,12 +124,8 @@ class FakeRuntime(IdaRuntime):
         del name, multi
         return tif.dstr() if hasattr(tif, "dstr") else "struct Foo_vtbl;"
 
-    def get_named_type(self, name: str):
-        assert name == "Foo_vtbl"
-        return self._vtable_tif
-
     def find_named_type(self, name: str):
-        return self._class_tif if name == "Foo" else None
+        return {"Foo": self._class_tif, "Foo_vtbl": self._vtable_tif}.get(name)
 
     def is_class_tinfo(self, tif) -> bool:
         return tif is self._class_tif

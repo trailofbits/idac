@@ -8,10 +8,10 @@ import uuid
 from pathlib import Path
 
 import pytest
-from ida_nexus import DatabaseHandle, find_database_owner, wait_database_released
+from ida_nexus import DatabaseHandle, find_database_owner
 
 from idac.nexus import NexusSession
-from tests.helpers import run_cli, run_cli_json
+from tests.helpers import run_cli, run_cli_json, shutdown_fixture_worker
 
 
 def _read_snapshot_comment(snapshot: Path, address: str) -> str | None:
@@ -30,12 +30,7 @@ def _read_snapshot_comment(snapshot: Path, address: str) -> str | None:
     finally:
         owner = find_database_owner(snapshot, timeout=5.0)
         if owner is not None:
-            handle = DatabaseHandle.attach(owner, keepalive=0.0)
-            try:
-                handle.shutdown_database(save=False)
-            finally:
-                handle.close()
-            assert wait_database_released(owner, timeout=30.0)
+            shutdown_fixture_worker(DatabaseHandle.attach(owner, keepalive=300.0), save=False, timeout=30.0)
 
 
 @pytest.mark.nexus_gui_live
@@ -60,7 +55,7 @@ def test_gui_attach_preview_save_close_and_reattach_lifecycle(tmp_path: Path) ->
 
     if sys.platform == "linux":
         hosted = run_cli(idac_cmd, cli_env, "database", "open", gui_database)
-        assert hosted.returncode == 1 and "cannot relocate" in hosted.stderr
+        assert hosted.returncode == 1 and "already has a worker" in hosted.stderr
 
     address: str | None = None
     original_comment: str | None = None
