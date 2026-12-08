@@ -399,6 +399,93 @@ def test_batch_interrupt_closes_and_writes_terminal_record_without_traceback(
     assert "Traceback" not in stderr
 
 
+@pytest.mark.parametrize("cancel", [KeyboardInterrupt, CancelledError, SystemExit])
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "batch_initialization",
+        "batch_execution",
+        "child_output",
+        "batch_checkpoint",
+        "database_save_or_session_close",
+        "batch_output",
+    ],
+)
+def test_batch_records_cancellation_before_propagating_it(tmp_path, monkeypatch, cancel, suffix, stage):
+    database = tmp_path / "sample.i64"
+    database.touch()
+    batch = tmp_path / "commands.idac"
+    batch.write_text("database show --json --out child.json\ncomment set 0x401000 later\n", encoding="utf-8")
+    journal = tmp_path / f"journal.{suffix}"
+    interruption = cancel(23)
+    injected = False
+
+    def interrupt(at):
+        nonlocal injected
+        if at == stage and not injected:
+            injected = True
+            raise interruption
+
+    class Session(RecordingSession):
+        def execute_operation(self, op, params, **kwargs):
+            interrupt("batch_execution")
+            return super().execute_operation(op, params, **kwargs)
+
+        def close(self):
+            if not self.closed:
+                super().close()
+                interrupt("database_save_or_session_close")
+
+    def read_journal(path):
+        raw = path.read_text(encoding="utf-8")
+        if suffix == "jsonl":
+            *rows, final = map(json.loads, raw.splitlines())
+            return rows, final
+        data = json.loads(raw)
+        return data["results"], data["finalization"]
+
+    replace = os.replace
+
+    def publish(src, dst):
+        if dst == journal:
+            rows, final = read_journal(Path(src))
+            if final["status"] == "pending":
+                interrupt("batch_checkpoint" if rows else "batch_initialization")
+            else:
+                interrupt("batch_output")
+        elif dst == tmp_path / "child.json":
+            interrupt("child_output")
+        return replace(src, dst)
+
+    monkeypatch.setattr("idac.nexus.NexusSession", Session)
+    monkeypatch.setattr(os, "replace", publish)
+    argv = ["batch", "-c", str(database), str(batch), "--out", str(journal)]
+    if cancel is SystemExit:
+        assert main(argv) == 23
+    elif cancel is KeyboardInterrupt:
+        assert main(argv) == 130
+    else:
+        with pytest.raises(CancelledError) as caught:
+            main(argv)
+        assert caught.value is interruption
+    assert injected and Session.instances[-1].closed
+    rows, final = read_journal(journal)
+    assert final["status"] == "interrupted" and final["stage"] == stage
+    assert final["error_kind"] == ("keyboard_interrupt" if cancel is KeyboardInterrupt else cancel.__name__)
+    if stage == "database_save_or_session_close":
+        assert final["persistence"] == "unconfirmed"
+    else:
+        assert final["session_finalization"]["status"] == "ok"
+    if stage == "batch_initialization":
+        assert not rows and not Session.instances[-1].operations
+    elif stage in {"batch_execution", "child_output", "batch_checkpoint"}:
+        assert len(rows) == 1 and rows[0]["status"] == ("ok" if stage == "batch_checkpoint" else "interrupted")
+        assert len(Session.instances[-1].operations) < 2
+    else:
+        assert [row["status"] for row in rows] == ["ok", "ok"]
+
+
 @pytest.mark.parametrize("oversize", [False, True])
 def test_interrupted_read_only_batch_reports_to_stdout(tmp_path, monkeypatch, capsys, oversize):
     batch = tmp_path / "reads.idac"
@@ -420,6 +507,103 @@ def test_interrupted_read_only_batch_reports_to_stdout(tmp_path, monkeypatch, ca
         journal = json.loads(output.out)
         assert [row["status"] for row in journal["results"]] == ["ok", "interrupted"]
         assert journal["finalization"]["status"] == "interrupted"
+
+
+@pytest.mark.parametrize("code", [23, None, "caller requested exit"])
+def test_batch_reports_when_interrupted_terminal_journal_cannot_be_published(
+    tmp_path, monkeypatch, recording_sessions, capsys, code
+):
+    database = tmp_path / "sample.i64"
+    database.touch()
+    batch = tmp_path / "commands.idac"
+    batch.write_text("comment set 0x401000 entry\n", encoding="utf-8")
+    journal = tmp_path / "journal.json"
+    replace = os.replace
+
+    interruption = SystemExit(code)
+
+    def publish(src, dst):
+        if dst == journal:
+            status = json.loads(Path(src).read_text(encoding="utf-8"))["finalization"]["status"]
+            if status == "ok":
+                raise interruption
+            if status == "interrupted":
+                raise OSError("disk full")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", publish)
+    argv = ["batch", "-c", str(database), str(batch), "--out", str(journal)]
+    if isinstance(code, int):
+        assert main(argv) == code
+    else:
+        with pytest.raises(SystemExit) as caught:
+            main(argv)
+        assert caught.value is interruption
+    checkpoint = json.loads(journal.read_text(encoding="utf-8"))
+    assert checkpoint["finalization"]["status"] == "pending"
+    assert [row["status"] for row in checkpoint["results"]] == ["ok"]
+    assert recording_sessions[-1].operations == ["comment_set"]
+    assert "writing the terminal journal also failed: disk full" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="directory sync requires O_DIRECTORY")
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+@pytest.mark.parametrize("repair_blocked", [False, True])
+def test_batch_records_failed_directory_sync_after_terminal_publication(
+    tmp_path, monkeypatch, recording_sessions, capsys, suffix, repair_blocked
+):
+    database = tmp_path / "sample.i64"
+    database.touch()
+    batch = tmp_path / "commands.idac"
+    batch.write_text("comment set main entry\n")
+    journal = tmp_path / f"journal.{suffix}"
+    sync = os.fsync
+    close = os.close
+    replace = os.replace
+    failed_fd = None
+
+    def read_final():
+        text = journal.read_text()
+        if suffix == "jsonl":
+            return json.loads(text.splitlines()[-1])
+        return json.loads(text)["finalization"]
+
+    def sync_directory(fd):
+        nonlocal failed_fd
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and journal.exists() and read_final()["status"] == "ok":
+            failed_fd = fd
+            raise OSError("directory sync failed")
+        sync(fd)
+
+    def close_directory(fd):
+        nonlocal failed_fd
+        close(fd)
+        if fd == failed_fd:
+            failed_fd = None
+            raise OSError("directory close failed")
+
+    def publish(src, dst):
+        if repair_blocked and dst == journal and journal.exists() and read_final()["status"] == "ok":
+            raise OSError("filesystem became read-only")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", sync_directory)
+    monkeypatch.setattr(os, "close", close_directory)
+    monkeypatch.setattr(os, "replace", publish)
+    assert main(["batch", "-c", str(database), str(batch), "--out", str(journal)]) == 1
+    diagnostic = capsys.readouterr().err
+    assert "directory sync failed" in diagnostic
+    assert "directory close failed" in diagnostic
+    final = read_final()
+    if repair_blocked:
+        assert final["status"] == "ok"
+        assert "filesystem became read-only" in diagnostic
+        assert str(journal) in diagnostic and "stale" in diagnostic
+    else:
+        assert final["status"] == "failed" and final["stage"] == "batch_output"
+        assert "directory sync failed" in final["error"]
+        assert "directory close failed" in final["error"]
+    assert recording_sessions[-1].operations == ["comment_set"]
 
 
 def test_batch_stops_when_interrupted_child_artifact_cleanup_fails(tmp_path, monkeypatch, recording_sessions, capsys):

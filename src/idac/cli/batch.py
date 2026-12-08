@@ -617,9 +617,25 @@ def _execute_batch(
         args.batch_journal_pending = False
     except BaseException as exc:
         finalization.record("batch_output", exc)
-        finalization.publication_notes.append(
-            f"could not confirm the final journal at {args.out}. Its visible contents may be stale"
-        )
+        if isinstance(exc, OSError) or not isinstance(exc, Exception):
+            # A failed write can already be visible (for example, directory fsync).
+            # Publish the failure once without rerunning any commands or cleanup.
+            try:
+                with interruptible():
+                    artifacts = journal.write(journal.report(finalization.report()))
+                args.batch_journal_pending = False
+            except BaseException as retry_error:
+                finalization.record("batch_output", retry_error)
+                finalization.publication_notes.extend(
+                    [
+                        f"writing the terminal journal also failed: {error_diagnostic(retry_error)}",
+                        f"could not confirm the final journal at {args.out}. Its visible contents may be stale",
+                    ]
+                )
+        else:
+            finalization.publication_notes.append(
+                f"could not confirm the final journal at {args.out}. Its visible contents may be stale"
+            )
 
     payload = journal.report(finalization.report())
     failure = finalization.primary.error if finalization.primary is not None else None
