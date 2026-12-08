@@ -147,8 +147,9 @@ idac decompile "ExampleClass::method_1" -c sample.i64
 ```
 
 To run from a checkout without installing globally, use `uv run idac --help`.
-On Linux with Nix, run the packaged CLI with `nix run . -- --help` or check
-your configured IDA installation with `nix run . -- doctor`.
+On Linux and Apple Silicon macOS, run the packaged CLI with `nix run . -- --help` or
+check your configured IDA installation with `nix run . -- doctor`. The Nix package
+uses the Python dependencies recorded in `uv.lock`.
 
 ## Requirements
 
@@ -413,8 +414,8 @@ To put an `idac` on your PATH that tracks your checkout, install it as editable:
 uv tool install -e .
 ```
 
-Run `make` to list integration checks and fixture build targets. On NixOS, enter
-`nix develop` for native test dependencies. The [TLA+ lifecycle model](docs/lifecycle/README.md)
+Run `make` to list integration checks and fixture build targets. On Linux or Apple
+Silicon macOS, enter `nix develop` for Python, uv, and the packaged CLI. The [TLA+ lifecycle model](docs/lifecycle/README.md)
 includes a TLC runner and identifies the corresponding Python tests.
 
 ## Credits

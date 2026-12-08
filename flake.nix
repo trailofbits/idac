@@ -16,7 +16,7 @@
 
   outputs = { self, nixpkgs, pyproject-nix, uv2nix }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
       workspaceOverlay = workspace.mkPyprojectOverlay { sourcePreference = "wheel"; };
@@ -75,11 +75,13 @@
         let
           # uv installs Linux wheels for the build backend and verification tools.
           # Give just uv and its children the ELF loader and C++ runtime they need.
-          uv = pkgs.buildFHSEnv {
-            name = "uv";
-            targetPkgs = p: [ p.stdenv.cc.cc.lib ];
-            runScript = "${pkgs.uv}/bin/uv";
-          };
+          uv = if pkgs.stdenv.hostPlatform.isLinux then
+            pkgs.buildFHSEnv {
+              name = "uv";
+              targetPkgs = p: [ p.stdenv.cc.cc.lib ];
+              runScript = "${pkgs.uv}/bin/uv";
+            }
+          else pkgs.uv;
         in {
           default = pkgs.mkShell {
             packages = [ pkgs.python312 uv self.packages.${pkgs.stdenv.hostPlatform.system}.default ];

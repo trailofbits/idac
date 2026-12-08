@@ -60,6 +60,25 @@ jobs:
       - name: Check lifecycle model
         run: nix shell --inputs-from . nixpkgs#tlaplus nixpkgs#ripgrep -c make check-lifecycle
 
+  nix-macos:
+    name: Nix package (Apple Silicon)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+
+      - name: Test the Nix CLI and development shell
+        run: |
+          nix flake check
+          nix develop --command idac --help
+
   test:
     name: Test (IDA ${{ matrix.ida-version }})
     # Fork and Dependabot PRs run without Actions secrets. Run their IDA
