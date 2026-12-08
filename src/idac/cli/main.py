@@ -23,7 +23,6 @@ from .commands import (
     targets,
     top_level,
     type_commands,
-    workspace,
 )
 from .errors import CliUserError
 from .execute import execute_parsed
@@ -48,7 +47,6 @@ def build_parser(*, prog: str = "idac") -> argparse.ArgumentParser:
     comment.register(parser, subparsers)
     type_commands.register(parser, subparsers)
     batch.register(parser, subparsers)
-    workspace.register(parser, subparsers)
     python_exec.register(parser, subparsers)
     preview.register(parser, subparsers)
     misc.register(parser, subparsers)

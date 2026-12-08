@@ -509,42 +509,6 @@ def test_unfiltered_type_lists_without_artifact_are_rejected(wrapper: str, tmp_p
         assert "this list can be very large" in payload["results"][0]["stderr"]
 
 
-@pytest.mark.parametrize("lint", [False, True])
-def test_batch_journals_do_not_require_a_database_for_local_commands(
-    lint: bool, tmp_path: Path, monkeypatch, capsys
-) -> None:
-    class UnavailableSession:
-        @property
-        def handle(self):
-            raise NexusSessionError("no READY Nexus database instance found", kind="no_ready_instance")
-
-        def __init__(self, **_kwargs: object) -> None:
-            pass
-
-        def list_targets(self) -> list[dict[str, object]]:
-            return []
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr("idac.nexus.NexusSession", UnavailableSession)
-    batch_path = tmp_path / "local.idac"
-    workspace = tmp_path / "workspace"
-    artifact = tmp_path / "batch.json"
-    batch_path.write_text(f"workspace init {workspace}\n", encoding="utf-8")
-    argv = ["batch", str(batch_path), "--out", str(artifact)]
-    if lint:
-        argv.append("--lint")
-
-    assert main(argv) == 0
-
-    payload = json.loads(artifact.read_text(encoding="utf-8"))
-    assert payload["ok"] is True
-    assert payload["results"][0]["status"] == "ok"
-    assert (workspace / "AGENTS.md").exists() is not lint
-    assert capsys.readouterr().out == ""
-
-
 def test_preview_does_not_publish_success_artifact_before_session_closes(
     tmp_path: Path,
     fake_nexus,
@@ -717,17 +681,6 @@ def test_batch_child_cannot_override_wrapper_timeout(tmp_path: Path, fake_nexus,
     assert payload["commands_succeeded"] == 0
     assert payload["commands_failed"] == 1
     assert "child commands cannot set --timeout" in payload["results"][0]["stderr"]
-
-
-def test_batch_without_selector_accepts_context_free_children(tmp_path: Path, fake_nexus, capsys) -> None:
-    batch_file = tmp_path / "workspace.idac"
-    batch_file.write_text(f"workspace init {tmp_path / 'scaffold'}\n", encoding="utf-8")
-
-    assert main(["batch", str(batch_file)]) == 0
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["commands_succeeded"] == 1
-    assert payload["commands_failed"] == 0
 
 
 def test_python_exec_renders_json_and_rejects_removed_persist_option(tmp_path: Path, fake_nexus, capsys) -> None:
