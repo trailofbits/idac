@@ -1,6 +1,6 @@
 TESTS :=
 
-.PHONY: all dev run lint format test test-unit test-integration coverage audit doc build check
+.PHONY: all dev run lint format test test-unit test-integration check-lifecycle coverage audit doc build check
 
 # If the user selects a specific test pattern to run, set pytest to fail fast
 # and only run tests that match the pattern. Otherwise, run the full suite.
@@ -11,7 +11,7 @@ else
 endif
 
 all:
-	@echo "make dev | lint | test | test-unit | test-integration"
+	@echo "make dev | lint | test | test-unit | test-integration | check-lifecycle"
 
 dev:
 	uv run --exact --group dev python --version
@@ -36,6 +36,9 @@ test-unit:
 
 test-integration:
 	uv run pytest -q -m "requires_ida"
+
+check-lifecycle:
+	bash docs/lifecycle/run.sh
 
 coverage:
 	uv run pytest -q --cov=idac --cov-report=term-missing
