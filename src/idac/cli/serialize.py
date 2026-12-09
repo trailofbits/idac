@@ -5,12 +5,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..output import DEFAULT_INLINE_CHAR_LIMIT, OutputTooLargeError, resolve_output_format, write_output_result
+from ..output import (
+    DEFAULT_INLINE_CHAR_LIMIT,
+    Artifact,
+    OutputFormat,
+    OutputTooLargeError,
+    render_output_prefix,
+    resolve_output_format,
+    write_output_result,
+)
 from .renderers import TEXT_RENDERERS, render_doctor
 from .result import CommandResult
-
-SUMMARY_CHAR_LIMIT = 1200
-_NO_INLINE_LIMIT = 10**9
 
 _LIST_COUNT_LABELS: dict[str, str] = {
     "list_targets": "target",
@@ -40,18 +45,18 @@ _DICT_COUNT_FIELDS: dict[str, tuple[str, str]] = {
 }
 
 
-def _terminal_color_enabled(*, fmt: str, out_path: Path | None) -> bool:
+def _terminal_color_enabled(*, fmt: OutputFormat, out_path: Path | None) -> bool:
+    if fmt != "text" or out_path is not None:
+        return False
     setting = os.environ.get("IDAC_COLOR", "").strip().lower()
     if setting in {"0", "false", "never", "no", "off"}:
         return False
     if setting in {"1", "true", "always", "yes", "on"}:
-        return fmt == "text" and out_path is None
-    if "NO_COLOR" in os.environ:
-        return False
-    return fmt == "text" and out_path is None and sys.stdout.isatty()
+        return True
+    return "NO_COLOR" not in os.environ and sys.stdout.isatty()
 
 
-def _render_value(render_op: str, value: Any, fmt: str, *, color: bool = False) -> Any:
+def _render_value(render_op: str, value: Any, fmt: OutputFormat, *, color: bool = False) -> Any:
     if fmt != "text":
         return value
     if render_op == "doctor":
@@ -95,39 +100,28 @@ def _result_count_summary(result: CommandResult) -> tuple[int, str] | None:
     return None
 
 
-def artifact_notice(result: CommandResult, artifact: dict[str, Any]) -> str | None:
-    path = artifact.get("artifact_path")
-    if not isinstance(path, str) or not path:
-        return None
+_ARTIFACT_DESCRIPTIONS = {
+    "preview": "preview data",
+    "decompile": "decompile text",
+    "disasm": "disassembly",
+    "ctree": "ctree output",
+}
 
-    if result.render_op == "preview":
-        return f"wrote preview data to {path}; inspect that file for the full result"
 
-    if result.render_op == "decompile":
-        return f"wrote decompile text to {path}; inspect that file for the full result"
-
-    if result.render_op == "disasm":
-        return f"wrote disassembly to {path}; inspect that file for the full result"
-
-    if result.render_op == "ctree":
-        return f"wrote ctree output to {path}; inspect that file for the full result"
-
+def artifact_notice(result: CommandResult, artifact: Artifact) -> str:
+    summary = _result_count_summary(result)
     if result.render_op == "decompile_bulk":
-        count = int(result.value.get("functions_total") or 0) if isinstance(result.value, dict) else 0
-        noun = _pluralize("function", count)
-        return f"wrote decompile summary for {count} {noun} to {path}; inspect that file for the full result"
-
-    if result.render_op == "batch":
-        count = int(result.value.get("commands_total") or 0) if isinstance(result.value, dict) else 0
-        noun = _pluralize("command", count)
-        return f"wrote batch log for {count} {noun} to {path}; inspect that file for the full result"
-
-    count_summary = _result_count_summary(result)
-    if count_summary is not None:
-        count, noun = count_summary
-        return f"wrote {count} {_pluralize(noun, count)} to {path}; inspect that file for the full result"
-
-    return f"wrote result to {path}; inspect that file for the full result"
+        count, noun = summary or (0, "function")
+        description = f"decompile summary for {count} {_pluralize(noun, count)}"
+    elif result.render_op == "batch":
+        count, noun = summary or (0, "command")
+        description = f"batch log for {count} {_pluralize(noun, count)}"
+    elif summary is not None:
+        count, noun = summary
+        description = f"{count} {_pluralize(noun, count)}"
+    else:
+        description = _ARTIFACT_DESCRIPTIONS.get(result.render_op, "result")
+    return f"wrote {description} to {artifact['artifact_path']}; inspect that file for the full result"
 
 
 def _inline_limit_hint(result: CommandResult, *, out_flag: str) -> str | None:
@@ -149,11 +143,11 @@ def _inline_limit_hint(result: CommandResult, *, out_flag: str) -> str | None:
 def emit_result(
     result: CommandResult,
     *,
-    fmt: str,
+    fmt: OutputFormat,
     out_path: Path | None,
     out_flag: str = "--out",
     inline_limit: int = DEFAULT_INLINE_CHAR_LIMIT,
-) -> list[dict[str, Any]]:
+) -> list[Artifact]:
     effective_fmt = resolve_output_format(fmt, out_path)
     rendered_value = _render_value(
         result.render_op,
@@ -166,13 +160,21 @@ def emit_result(
         fmt=effective_fmt,
         out_path=out_path,
         stem=result.render_op,
-        inline_char_limit=_NO_INLINE_LIMIT,
+        inline_char_limit=None,
     )
     if output.artifact is not None:
         return [output.artifact]
     if len(output.rendered) > inline_limit:
-        snippet = output.rendered[:SUMMARY_CHAR_LIMIT]
-        sys.stdout.write(snippet if snippet.endswith("\n") else snippet + "\n")
+        count_field = _DICT_COUNT_FIELDS.get(result.render_op)
+        prefix = render_output_prefix(
+            rendered_value,
+            output.rendered,
+            fmt=effective_fmt,
+            limit=inline_limit,
+            items_key=count_field[0] if count_field else None,
+        )
+        if prefix:
+            sys.stdout.write(prefix)
         raise OutputTooLargeError(
             chars=len(output.rendered),
             limit=inline_limit,
