@@ -1,11 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- Raised the minimum versions to ida-nexus 0.14.2 and ida-domain 0.6.0. The CLI now uses Nexus protocol 10. Update the IDA plugin alongside the CLI when upgrading from 0.20.0. Hosted `database open` reports detected Nexus version mismatches before opening the database.
+- Added a Nix package and development shell for x86-64 Linux, ARM64 Linux, and Apple silicon macOS. Both use the same locked ida-nexus release for the CLI and the IDA plugin.
+- Removed `workspace init`. Use your existing workspace and the workflow templates in the idac Agent Plugin.
+- On Linux, `database open` now stays in the foreground. Update scripts that capture its output with command substitution to keep `idac database open PATH --json` running in a separate session and read the `record_id` from its READY output. Use `--instance RECORD_ID` for subsequent commands and `idac database close --instance RECORD_ID` to finish.
+- Set the default hosted idle timeout and database startup, shutdown, and operation timeouts to 600 seconds.
+- Added `idac strings` to browse IDA's Strings view by address, byte length, type, and text, with an optional `--segment` filter. `idac xrefs` text output now shows the source address and function, an arrow to the target, and the reference kind.
+- Added `idac imports --demangle` to display demangled import names.
+- Oversized inline output now stops at complete line or record boundaries. Use `--out` for the full result.
+- Discard retries have a deadline. If discard remains unconfirmed, the CLI identifies the worker and database for recovery.
+- Failed mutation rollback now triggers recovery before any further save. The legacy close helper accepts a confirmed discard after another client checkpoints the database while the worker is still shared.
+- Batch reports syntax errors across the command file before execution. Offline batch lint can write its journal before Nexus initialization and warns when a decompilation may reuse pseudocode cached before a type or analysis change.
+- Class vtable inspection with `--runtime` can read a known binary table before its type is recovered. Type checks accept function-pointer parameters named `session` on databases where IDA resolves that name without a local type ordinal.
+
 ## 0.20.0
 
 This release moves live and headless execution to ida-nexus, updates database selection and saving, and distributes agent guidance as a separate plugin.
 
 - Replaced the GUI bridge and headless daemon with ida-nexus, requiring Python 3.11+, IDA Pro 9.4+, `ida-nexus>=0.13.2`, and `ida-domain>=0.5.1`. Use `idac setup gui` to install the matching Nexus GUI component, then restart IDA or load the component and run `idac doctor`.
-- Changed `-c/--context` to accept an existing `.i64` or binary path directly, replacing `db:`, `pid:`, `module:`, and bare module selectors. Paths attach to a matching GUI or reuse or start a headless worker. Use `--instance RECORD_ID` from `targets list --json` for an exact READY instance; omitting selectors requires exactly one READY instance. Legacy `.idb` databases must be converted to `.i64`.
+- Changed `-c/--context` to accept an existing `.i64` or binary path directly, replacing `db:`, `pid:`, `module:`, and bare module selectors. Paths attach to a matching GUI or reuse or start a headless worker. Use `--instance RECORD_ID` from `targets list --json` for an exact READY instance; omitting selectors requires exactly one READY instance. 32-bit `.idb` databases must be converted to `.i64`.
 - Added persistent Linux sessions through `database open` and `database close --instance RECORD_ID`, with serialized commands and `--discard` recovery after uncertain failures. Removed `targets cleanup`; `targets list --json` now returns Nexus records with `record_id` and discovery `state`.
 - Headless opens wait for auto-analysis, workers stay warm for five idle minutes, and successful mutations save automatically, including earlier successful batch steps when a later step fails. GUI saving remains explicit. `database save` checkpoints the selected database and no longer accepts a destination path.
 - Failed previews and interrupted requests discard affected headless workers without saving uncertain state. Target and compatibility errors fail explicitly without retrying on another instance; GUI preview failures require inspecting or undoing in-memory changes before saving.

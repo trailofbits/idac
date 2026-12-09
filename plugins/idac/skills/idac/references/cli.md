@@ -15,7 +15,7 @@ edits, follow [mutation workflows](workflows.md#safe-mutation-loop).
 - `function list` also accepts `--segment` to scope by segment and `--limit` to cap returned rows; `search bytes` accepts `--limit` too
 - function-taking commands can resolve a unique demangled C++ name such as `ExampleClass::method_1`; if multiple functions match, use a mangled name, full signature, or address
 - `segment list` lists database segments
-- maintenance operations live under `misc`; installation commands live under `setup`; workspace scaffolding lives under `workspace`
+- Maintenance operations live under `misc` and installation commands under `setup`.
 
 ## Context selection
 
@@ -192,14 +192,6 @@ IDA maintenance commands live under `misc`:
   Preview restores the original name, its automatic/public/weak flags, and its
   visibility in IDA's name list.
 - `misc reanalyze` — re-run IDA analysis on a function or range. Batch-safe, not preview-capable; place it between type/prototype mutations and local cleanup. Add `--end` for a range instead of a single function.
-
-Workspace scaffolding lives under `workspace`:
-
-- `workspace init [DEST]` — create a recovery workspace with `audit/`, `headers/`,
-  `scripts/`, `prompts/`, and `.idac/tmp/`, with shared `AGENTS.md` guidance for
-  Claude and Codex. Reuse existing workspace conventions.
-  `--force` overwrites user-tunable config; use it only when replacing that config
-  is intended.
 
 ## Output notes
 
