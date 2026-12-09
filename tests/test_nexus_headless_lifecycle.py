@@ -6,17 +6,97 @@ import signal
 import subprocess
 import sys
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
 
 from tests.helpers import (
+    open_foreground_database,
     run_cli_json,
     run_nexus,
     run_nexus_json,
     run_preview_json,
     shutdown_nexus_worker_without_save,
 )
+
+
+def test_cli_runs_hcli_and_opens_an_idalib_database(idac_cmd, idac_env, copy_database, tiny_database, tmp_path):
+    database = copy_database(tiny_database)
+    env = {**idac_env, "IDA_NEXUS_IDALIB_ONLY": "1"}
+    env.pop("PYTHONPATH", None)
+    env.pop("VIRTUAL_ENV", None)
+    doctor = subprocess.run(
+        [*idac_cmd, "doctor", "--json"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
+    )
+    checks = json.loads(doctor.stdout)["checks"]
+    plugin = next(check for check in checks if check["component"] == "gui" and check["name"] == "plugin")
+    assert plugin["status"] in {"ok", "warn"}, plugin
+    if env.get("IDAC_NIX_PLUGIN_DIR"):
+        assert plugin["status"] == "ok", plugin
+    opened = subprocess.run(
+        [*idac_cmd, "database", "show", "-c", str(database), "--json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert opened.returncode == 0, opened.stderr
+    assert json.loads(opened.stdout)["database_path"] == str(database)
+
+
+@pytest.mark.parametrize("entry_point", ["package", "dev-shell"])
+def test_nix_loads_locked_nexus_in_idat(entry_point, idac_env, copy_database, tiny_database):
+    plugin_dir = os.environ.get("IDAC_NIX_PLUGIN_DIR")
+    if not plugin_dir:
+        pytest.skip("requires the Nix development shell")
+    plugin = Path(plugin_dir, "plugins", "ida-nexus", "ida-plugin.json")
+    assert json.loads(plugin.read_text())["plugin"]["version"] == version("ida-nexus")
+    database = copy_database(tiny_database)
+    env = dict(idac_env)
+    env.pop("IDA_NEXUS_IDALIB_ONLY", None)
+    python_env = Path(os.environ["IDAPYTHON_VENV_EXECUTABLE"]).parent.parent
+    if entry_point == "package":
+        executable = os.environ.get("IDAC_TEST_EXECUTABLE")
+        if not executable:
+            pytest.skip("requires the built Nix package")
+        idac_cmd = [executable]
+        if install_dir := env.pop("IDADIR", None):
+            config = Path(env["IDAUSR"], "ida-config.json")
+            config.write_text(json.dumps({"Paths": {"ida-install-dir": install_dir}}), encoding="utf-8")
+        for name in ("HCLI_IDAUSR", "IDAPYTHON_VENV_EXECUTABLE", "IDAC_NIX_PLUGIN_DIR", "PYTHONPATH"):
+            env.pop(name, None)
+    else:
+        idac_cmd = [sys.executable, "-m", "idac"]
+        env["IDAUSR"] = os.pathsep.join((env["IDAUSR"], plugin_dir))
+
+    with open_foreground_database(idac_cmd, env, database) as (_, session):
+        record_id = session["record_id"]
+        targets = run_cli_json(idac_cmd, env, "targets", "list")
+        target = next(row for row in targets if row["record_id"] == record_id)
+        assert target["backend"] == "idat"
+        result = run_cli_json(
+            idac_cmd,
+            env,
+            "py",
+            "exec",
+            "--stdin",
+            "--instance",
+            record_id,
+            input_text=(
+                "import ida_nexus\n"
+                "import ida_diskio\n"
+                "from importlib.metadata import version\n"
+                'result = (version("ida-nexus"), ida_nexus.__file__, list(ida_diskio.get_ida_subdirs("plugins")), '
+                "ida_diskio.get_user_idadir())\n"
+            ),
+        )["result"]
+        assert result[0] == version("ida-nexus")
+        assert Path(result[1]).is_relative_to(python_env)
+        manifests = (Path(directory, "ida-nexus", "ida-plugin.json") for directory in result[2])
+        assert next(manifest for manifest in manifests if manifest.is_file()) == plugin
+        assert result[3] == idac_env["IDAUSR"]
 
 
 def test_rejected_reader_preserves_another_clients_unsaved_edit(idac_cmd, idac_env, copy_database, tiny_database):

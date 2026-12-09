@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -107,6 +108,14 @@ def _run_hcli_status(
     runner: CommandRunner,
 ) -> DoctorCheck:
     expected = runtime_requirements()["ida-nexus"]
+    environment = None
+    if plugin_dir := os.environ.get("IDAC_NIX_PLUGIN_DIR"):
+        from ida_nexus.paths import find_ida_install_dir
+
+        # HCLI only checks its primary plugin directory. Resolve IDA using the personal profile.
+        environment = {**os.environ, "HCLI_IDAUSR": plugin_dir}
+        if install_dir := find_ida_install_dir():
+            environment["IDADIR"] = str(install_dir)
     try:
         process = runner(
             list(HCLI_STATUS_COMMAND),
@@ -114,6 +123,7 @@ def _run_hcli_status(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=environment,
         )
     except subprocess.TimeoutExpired:
         return _check(

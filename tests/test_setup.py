@@ -25,9 +25,7 @@ def test_setup_gui_installs_the_supported_stack() -> None:
         observed["command"] = command
         observed["timeout"] = kwargs["timeout"]
         environment = kwargs["env"]
-        observed["constraints"] = {
-            name: Path(environment[name]).read_text(encoding="utf-8") for name in ("PIP_CONSTRAINT", "UV_CONSTRAINT")
-        }
+        observed["constraint"] = Path(environment["PIP_CONSTRAINT"]).read_text(encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, "Installed plugin: ida-nexus", "")
 
     result = setup.setup_gui(timeout=30.0, runner=runner, environ={"PATH": "/bin"})
@@ -39,9 +37,7 @@ def test_setup_gui_installs_the_supported_stack() -> None:
     assert result["version"] == nexus_version
     assert result["source"] == source
     assert result["ida_domain_requirement"] == str(domain_requirement)
-    assert observed["constraints"] == dict.fromkeys(
-        ("PIP_CONSTRAINT", "UV_CONSTRAINT"), f"ida-domain{domain_requirement}\n"
-    )
+    assert observed["constraint"] == f"ida-domain{domain_requirement}\n"
 
 
 def test_setup_gui_surfaces_installer_failure() -> None:
@@ -50,3 +46,18 @@ def test_setup_gui_surfaces_installer_failure() -> None:
 
     with pytest.raises(OSError, match=r"ida-hcli failed.*dependency resolution failed"):
         setup.setup_gui(runner=runner, environ={})
+
+
+def test_setup_gui_reports_the_bundled_plugin_under_nix(tmp_path: Path) -> None:
+    def runner(*_args, **_kwargs):
+        pytest.fail("Nix already provides the plugin")
+
+    result = setup.setup_gui(
+        runner=runner,
+        environ={"IDAC_NIX_PLUGIN_DIR": str(tmp_path)},
+    )
+
+    assert result["installed"] is True
+    assert result["version"] == metadata.version("ida-nexus")
+    assert result["installer"] == "nix"
+    assert result["source"] == str(tmp_path / "plugins" / "ida-nexus")

@@ -128,9 +128,9 @@ def handler_hierarchy_stripped_database(fixtures_dir: Path) -> Path:
 
 @pytest.fixture(scope="session")
 def idac_cmd() -> list[str]:
-    """
-    Run the package through the current interpreter against the local source tree.
-    """
+    """Run the checkout by default, or an installed executable for package verification."""
+    if executable := os.environ.get("IDAC_TEST_EXECUTABLE"):
+        return [executable]
     return [sys.executable, "-m", "idac"]
 
 

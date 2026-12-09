@@ -120,3 +120,17 @@ jobs:
         run: |
           uv run --locked ida-nexus worker --probe
           make test-integration
+
+      - name: Install Nix for package verification
+        if: steps.changes.outputs.code == 'true' && matrix.ida-version == '9.5'
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+
+      - name: Test the Nix CLI and development shell
+        if: steps.changes.outputs.code == 'true' && matrix.ida-version == '9.5'
+        run: |
+          nix flake check
+          package=$(nix build --no-link --print-out-paths)
+          IDAC_TEST_EXECUTABLE="$package/bin/idac" nix develop --command uv run pytest -q \
+            tests/test_nexus_headless_lifecycle.py::test_cli_runs_hcli_and_opens_an_idalib_database \
+            tests/test_nexus_headless_lifecycle.py::test_nix_loads_locked_nexus_in_idat \
+            tests/test_cli_numbers.py
