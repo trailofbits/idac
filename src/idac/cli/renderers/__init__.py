@@ -297,20 +297,27 @@ def render_lines(value: Any) -> str:
     return _fallback(value)
 
 
+_XREF_KIND_LABELS = {
+    "code": "code reference",
+    "data": "data reference",
+    "flow": "fallthrough",
+    "informational": "informational reference",
+    "offset": "address reference",
+    "text": "text reference",
+    "unknown": "unknown reference",
+}
+
+
 def render_xrefs(value: Any) -> str:
     def render_row(item: Any) -> str:
-        return " | ".join(
-            str(part)
-            for part in (
-                item.get("from"),
-                item.get("to"),
-                item.get("kind"),
-                item.get("type"),
-                "user" if item.get("user") else None,
-                item.get("function"),
-            )
-            if part not in (None, "")
-        )
+        source = item.get("from", "<unknown>")
+        if function := item.get("function"):
+            source = f"{source} ({function})"
+        kind = item.get("kind", "unknown")
+        label = _XREF_KIND_LABELS.get(kind, kind)
+        if item.get("user"):
+            label += ", user-defined"
+        return f"{source} -> {item.get('to', '<unknown>')}  [{label}]"
 
     return _render_list_rows(value, render_row)
 
@@ -322,6 +329,14 @@ def render_strings(value: Any) -> str:
     )
 
 
+def render_string_list(value: Any) -> str:
+    def render_row(item: Any) -> str:
+        text = json.dumps(item["text"], ensure_ascii=False)
+        return f"{item['address']}  length={item['length']}  type={item['type']}  {text}"
+
+    return _render_list_rows(value, render_row)
+
+
 def render_imports(value: Any) -> str:
     if not isinstance(value, list) or not value:
         return "none"
@@ -330,7 +345,8 @@ def render_imports(value: Any) -> str:
         name = module.get("module", "<unnamed>")
         rows.append(f"[{name}]")
         for item in module.get("entries", []):
-            rows.append(f"{item.get('address', '<unknown>')}  {item.get('name', '<unnamed>')}")
+            display_name = item.get("display_name") or item.get("name", "<unnamed>")
+            rows.append(f"{item.get('address', '<unknown>')}  {display_name}")
     return "\n".join(rows)
 
 
@@ -668,35 +684,6 @@ def render_python_exec(value: Any) -> str:
     return "ok"
 
 
-def render_workspace_init(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _fallback(value)
-    destination = str(value.get("display_destination") or value.get("destination") or ".")
-    suffix = "" if destination.endswith("/") else "/"
-    lines = [f"Created {destination}{suffix}"]
-    for item in value.get("created") or []:
-        lines.append(f"  {item}")
-    overwritten = value.get("overwritten") or []
-    if overwritten:
-        lines.append("Overwrote:")
-        for item in overwritten:
-            lines.append(f"  {item}")
-    git = value.get("git") or {}
-    if git.get("initialized"):
-        lines.append("Initialized git repository.")
-    else:
-        repo_root = git.get("repo_root")
-        if repo_root not in (None, ""):
-            lines.append(f"Using existing git repository: {repo_root}")
-    next_steps = value.get("next_steps") or []
-    if next_steps:
-        lines.append("")
-        lines.append("Next steps:")
-        for index, step in enumerate(next_steps, start=1):
-            lines.append(f"  {index}. {step}")
-    return "\n".join(lines)
-
-
 TEXT_RENDERERS: dict[str, Callable[[Any], str]] = {
     "doctor": render_doctor,
     "list_targets": render_target_list,
@@ -716,6 +703,7 @@ TEXT_RENDERERS: dict[str, Callable[[Any], str]] = {
     "search_bytes": render_search_results,
     "xrefs": render_xrefs,
     "strings": render_strings,
+    "string_list": render_string_list,
     "imports": render_imports,
     "bookmark_get": render_bookmarks,
     "bookmark_add": _fallback,
@@ -757,7 +745,6 @@ TEXT_RENDERERS: dict[str, Callable[[Any], str]] = {
     "reanalyze": _fallback,
     "python_exec": render_python_exec,
     "decompile_bulk": render_decompile_bulk,
-    "workspace_init": render_workspace_init,
     "setup_gui": _fallback,
 }
 
@@ -791,6 +778,5 @@ __all__ = [
     "render_type_declare",
     "render_type_show",
     "render_types",
-    "render_workspace_init",
     "render_xrefs",
 ]

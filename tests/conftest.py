@@ -42,8 +42,8 @@ def _nexus_ida_available() -> bool:
 
     configured = os.environ.get("IDADIR")
     if not configured:
-        idausr = Path(os.environ.get("IDAUSR", Path.home() / ".idapro")).expanduser()
-        config_path = Path(str(idausr).split(os.pathsep)[0]) / "ida-config.json"
+        idausr = os.environ.get("IDAUSR", str(Path.home() / ".idapro"))
+        config_path = Path(idausr.split(os.pathsep, 1)[0]).expanduser() / "ida-config.json"
         try:
             payload = json.loads(config_path.read_text(encoding="utf-8"))
             paths = payload.get("Paths", {})
@@ -146,25 +146,19 @@ def _shutdown_nexus_workers(env: dict[str, str]) -> None:
     """Stop fixture-owned headless instances through ida-nexus's public API."""
 
     code = """
-from ida_nexus import DatabaseHandle, InstanceState, discover_databases, wait_database_released
+from ida_nexus import DatabaseHandle, InstanceState, discover_databases
+from tests.helpers import shutdown_fixture_worker
 
 for discovered in discover_databases(timeout=1.0):
-    if discovered.state is not InstanceState.READY or discovered.instance.backend != "idalib":
-        continue
-    instance = discovered.instance
-    handle = DatabaseHandle.attach(instance, keepalive=0.0)
-    try:
-        handle.shutdown_database(save=True)
-    finally:
-        handle.close()
-    if not wait_database_released(instance, timeout=20.0):
-        raise TimeoutError(f"Nexus worker did not release {instance.record_id}")
+    if discovered.state is InstanceState.READY and discovered.instance.backend in {"idalib", "idat"}:
+        handle = DatabaseHandle.attach(discovered.instance, keepalive=300.0)
+        shutdown_fixture_worker(handle, save=True, timeout=20.0)
 """
     subprocess.run(
         [sys.executable, "-c", code],
+        cwd=_repo_root(),
         check=True,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.DEVNULL,
         env=env,
         timeout=30,
     )
@@ -188,7 +182,8 @@ def idac_env() -> dict[str, str]:
     env["PYTHONPATH"] = str(_repo_root() / "src")
     runtime_dir = Path(tempfile.mkdtemp(prefix="idac-test-runtime-"))
     idausr_dir = Path(tempfile.mkdtemp(prefix="idac-test-idapro-"))
-    source_idausr = Path(env.get("IDAUSR", Path.home() / ".idapro")).expanduser()
+    user_dirs = env.get("IDAUSR", str(Path.home() / ".idapro"))
+    source_idausr = Path(user_dirs.split(os.pathsep, 1)[0]).expanduser()
     _prepare_isolated_idausr(source_idausr, idausr_dir)
     env["IDA_NEXUS_STATE_DIR"] = str(runtime_dir)
     env["IDAUSR"] = str(idausr_dir)

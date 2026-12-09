@@ -27,6 +27,7 @@ _LIST_COUNT_LABELS: dict[str, str] = {
     "class_list": "class",
     "class_candidates": "candidate",
     "strings": "string",
+    "string_list": "string",
     "imports": "import module",
 }
 
@@ -183,9 +184,3 @@ def emit_result(
         )
     sys.stdout.write(output.rendered)
     return []
-
-
-def json_or_jsonl_from_path(path: Path | None) -> str:
-    if path is not None and path.suffix.lower() == ".jsonl":
-        return "jsonl"
-    return "json"

@@ -27,26 +27,30 @@ def test_render_database_info_includes_main_start_and_entry_addresses() -> None:
         }
     )
 
-    assert "0x100000100" in rendered
-    assert "0x100000120" in rendered
-    assert "0x100000200" in rendered
+    fields = dict(line.split(": ", 1) for line in rendered.splitlines())
+    assert {key: fields[key] for key in ("main_ea", "start_ea", "entry_ea")} == {
+        "main_ea": "0x100000100",
+        "start_ea": "0x100000120",
+        "entry_ea": "0x100000200",
+    }
 
 
 def test_render_function_list_uses_render_name_when_present() -> None:
-    rendered = render_function_list(
-        [
-            {
-                "address": "0x401000",
-                "name": "__ZN3Foo3barEv",
-                "display_name": "Foo::bar()",
-                "render_name": "Foo::bar()",
-                "section": ".text",
-            }
-        ]
-    )
-
-    assert "Foo::bar()" in rendered
-    assert "__ZN3Foo3barEv" not in rendered
+    raw_name = "__ZN3Foo3barEv"
+    display_name = "Foo::bar()"
+    for name in (raw_name, display_name):
+        rendered = render_function_list(
+            [
+                {
+                    "address": "0x401000",
+                    "name": raw_name,
+                    "display_name": display_name,
+                    "render_name": name,
+                    "section": ".text",
+                }
+            ]
+        )
+        assert rendered.split(maxsplit=2)[-1] == name
 
 
 def test_render_function_show_includes_display_name() -> None:
@@ -65,7 +69,7 @@ def test_render_function_show_includes_display_name() -> None:
     assert "Foo::bar()" in rendered
 
 
-def test_render_xrefs_includes_normalized_kind_and_raw_type() -> None:
+def test_render_xrefs_shows_direction_and_reference_kind() -> None:
     rendered = render_xrefs(
         [
             {
@@ -75,12 +79,21 @@ def test_render_xrefs_includes_normalized_kind_and_raw_type() -> None:
                 "type": "Code_Near_Call",
                 "user": False,
                 "function": "main",
-            }
+            },
+            {
+                "from": "0x401030",
+                "to": "0x401000",
+                "kind": "offset",
+                "type": "Data_Offset",
+                "user": True,
+            },
         ]
     )
 
-    assert "call" in rendered
-    assert "Code_Near_Call" in rendered
+    assert rendered.splitlines() == [
+        "0x401020 (main) -> 0x401000  [call]",
+        "0x401030 -> 0x401000  [address reference, user-defined]",
+    ]
 
 
 def test_render_type_declare_includes_bisect_diagnostics() -> None:

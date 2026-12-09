@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.helpers import run_nexus_json
+import pytest
+
+from tests.helpers import run_nexus_json, tiny_sum_local
 
 
 def test_nexus_local_list(
@@ -16,8 +18,10 @@ def test_nexus_local_list(
     assert payload["function"] == "main"
     locals_rows = payload["locals"]
     assert any(item["name"] == "argc" for item in locals_rows if isinstance(item, dict))
-    assert any(item["name"] == "v4" and item["is_stack"] for item in locals_rows if isinstance(item, dict))
-    assert all(item.get("local_id") for item in locals_rows if isinstance(item, dict))
+    assert tiny_sum_local(payload)["type"] == "int"
+    ids = [row["local_id"] for row in locals_rows]
+    assert all(isinstance(local_id, str) and local_id for local_id in ids)
+    assert len(ids) == len(set(ids))
 
 
 def test_nexus_local_id_remains_valid_after_rename(
@@ -28,7 +32,7 @@ def test_nexus_local_id_remains_valid_after_rename(
 ) -> None:
     database = copy_database(tiny_database)
     listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
-    target = next(item for item in listed["locals"] if isinstance(item, dict) and item.get("name") == "v4")
+    target = tiny_sum_local(listed)
 
     renamed = run_nexus_json(
         idac_cmd,
@@ -44,7 +48,8 @@ def test_nexus_local_id_remains_valid_after_rename(
         "sum_value",
     )
     assert isinstance(renamed, dict)
-    assert any(item["name"] == "sum_value" for item in renamed["locals"] if isinstance(item, dict))
+    assert tiny_sum_local(renamed)["name"] == "sum_value"
+    assert tiny_sum_local(renamed)["local_id"] == target["local_id"]
 
     renamed = run_nexus_json(
         idac_cmd,
@@ -60,7 +65,8 @@ def test_nexus_local_id_remains_valid_after_rename(
         "sum_value_again",
     )
     assert isinstance(renamed, dict)
-    assert any(item["name"] == "sum_value_again" for item in renamed["locals"] if isinstance(item, dict))
+    assert tiny_sum_local(renamed)["name"] == "sum_value_again"
+    assert tiny_sum_local(renamed)["local_id"] == target["local_id"]
 
 
 def test_nexus_local_update_accepts_stable_selectors_without_positional_selector(
@@ -71,7 +77,7 @@ def test_nexus_local_update_accepts_stable_selectors_without_positional_selector
 ) -> None:
     database = copy_database(tiny_database)
     listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
-    target = next(item for item in listed["locals"] if isinstance(item, dict) and item.get("name") == "v4")
+    target = tiny_sum_local(listed)
 
     updated = run_nexus_json(
         idac_cmd,
@@ -106,7 +112,8 @@ def test_nexus_local_update_accepts_stable_selectors_without_positional_selector
         "sum_value_2",
     )
     assert isinstance(updated, dict)
-    assert any(item["name"] == "sum_value_2" for item in updated["locals"] if isinstance(item, dict))
+    assert tiny_sum_local(updated)["name"] == "sum_value_2"
+    assert tiny_sum_local(updated)["local_id"] == target["local_id"]
 
 
 def test_nexus_local_rename_accepts_stable_selector_without_positional_selector(
@@ -117,7 +124,7 @@ def test_nexus_local_rename_accepts_stable_selector_without_positional_selector(
 ) -> None:
     database = copy_database(tiny_database)
     listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
-    target = next(item for item in listed["locals"] if isinstance(item, dict) and item.get("name") == "v4")
+    target = tiny_sum_local(listed)
 
     renamed = run_nexus_json(
         idac_cmd,
@@ -133,10 +140,22 @@ def test_nexus_local_rename_accepts_stable_selector_without_positional_selector(
         "sum_value",
     )
     assert isinstance(renamed, dict)
-    assert any(item["name"] == "sum_value" for item in renamed["locals"] if isinstance(item, dict))
+    assert tiny_sum_local(renamed)["name"] == "sum_value"
+    assert tiny_sum_local(renamed)["local_id"] == target["local_id"]
 
 
-def test_nexus_local_retype_accepts_stable_selector_without_positional_selector(
+@pytest.mark.parametrize(
+    ("selector", "key", "type_option"),
+    [
+        ("--local-id", "local_id", "--decl"),
+        ("--index", "index", "--type"),
+    ],
+    ids=["stable-id-with-declaration", "index-with-shorthand"],
+)
+def test_nexus_local_retype_accepts_stable_selectors(
+    selector: str,
+    key: str,
+    type_option: str,
     idac_cmd: list[str],
     idac_env: dict[str, str],
     copy_database,
@@ -144,7 +163,7 @@ def test_nexus_local_retype_accepts_stable_selector_without_positional_selector(
 ) -> None:
     database = copy_database(tiny_database)
     listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
-    target = next(item for item in listed["locals"] if isinstance(item, dict) and item.get("name") == "v4")
+    target = tiny_sum_local(listed)
 
     retyped = run_nexus_json(
         idac_cmd,
@@ -154,40 +173,10 @@ def test_nexus_local_retype_accepts_stable_selector_without_positional_selector(
         "locals",
         "retype",
         "main",
-        "--local-id",
-        target["local_id"],
-        "--decl",
-        "unsigned int v4;",
-    )
-    assert isinstance(retyped, dict)
-    updated = next(
-        item for item in retyped["locals"] if isinstance(item, dict) and item["local_id"] == target["local_id"]
-    )
-    assert updated["type"] == "unsigned int"
-
-
-def test_nexus_local_retype_accepts_type_shorthand(
-    idac_cmd: list[str],
-    idac_env: dict[str, str],
-    copy_database,
-    tiny_database: Path,
-) -> None:
-    database = copy_database(tiny_database)
-    listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
-    target = next(item for item in listed["locals"] if isinstance(item, dict) and item.get("name") == "v4")
-
-    retyped = run_nexus_json(
-        idac_cmd,
-        idac_env,
-        database,
-        "function",
-        "locals",
-        "retype",
-        "main",
-        "--index",
-        str(target["index"]),
-        "--type",
-        "unsigned int",
+        selector,
+        str(target[key]),
+        type_option,
+        f"unsigned int {target['name']};" if type_option == "--decl" else "unsigned int",
     )
     assert isinstance(retyped, dict)
     updated = next(

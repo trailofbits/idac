@@ -1,58 +1,40 @@
 from __future__ import annotations
 
-import argparse
-from typing import Any
+import click
 
 from ...doctor import run_doctor
-from ..argparse_utils import add_command, add_output_options, positive_timeout
-from ..commands.common import command_result
+from ..command import Command, Invocation, positive_timeout
 from ..result import CommandResult
 
 
-def _check(args: argparse.Namespace) -> CommandResult:
-    result = run_doctor(timeout=getattr(args, "timeout", None))
-    healthy = bool(result.get("healthy"))
-    return command_result(
-        "doctor",
-        result,
-        exit_code=0 if healthy else 1,
-        stderr_lines=[] if healthy else _doctor_failure_lines(result),
-    )
+def _check(args: Invocation) -> CommandResult:
+    result = run_doctor(timeout=args.selection.timeout)
+    lines: list[str] = []
+    if not result["healthy"]:
+        lines.append(f"doctor failed: status={result['status']}")
+        lines.extend(
+            f"{check['component']}.{check['name']}: {check['summary'].strip()}"
+            for check in result["checks"]
+            if check["status"] == "error"
+        )
+    return CommandResult("doctor", result, exit_code=0 if result["healthy"] else 1, stderr_lines=lines)
 
 
-def _doctor_failure_lines(result: dict[str, Any]) -> list[str]:
-    status = result.get("status", "unknown")
-    lines = [f"doctor failed: status={status}"]
-    checks = result.get("checks")
-    if not isinstance(checks, list):
-        return lines
-    error_rows = [item for item in checks if isinstance(item, dict) and item.get("status") == "error"]
-    if not error_rows:
-        return lines
-    for item in error_rows:
-        component = item.get("component", "unknown")
-        name = item.get("name", "check")
-        summary = str(item.get("summary") or "failed").strip()
-        lines.append(f"{component}.{name}: {summary}")
-    return lines
-
-
-def register(
-    root_parser: argparse.ArgumentParser, subparsers: argparse._SubParsersAction[argparse.ArgumentParser]
-) -> None:
-    parser = add_command(
-        root_parser, subparsers, "doctor", help_text="Inspect the Nexus environment and installed agent skill versions"
-    )
-    parser.add_argument(
-        "--timeout",
-        type=positive_timeout,
-        default=argparse.SUPPRESS,
-        help="Diagnostic subprocess, Nexus discovery, and probe timeout in seconds",
-    )
-    add_output_options(parser, default_format="text")
-    parser.set_defaults(
-        run=_check,
-        _accepts_timeout=True,
-        allow_batch=True,
-        allow_preview=False,
+def register(root: click.Group) -> None:
+    root.add_command(
+        Command(
+            "doctor",
+            "Inspect the Nexus environment and installed agent plugin versions",
+            _check,
+            nexus=False,
+            allow_preview=False,
+            params=[
+                click.Option(
+                    ["--timeout"],
+                    type=positive_timeout,
+                    metavar="SECONDS",
+                    help="Diagnostic subprocess, Nexus discovery, and probe timeout in seconds",
+                )
+            ],
+        )
     )

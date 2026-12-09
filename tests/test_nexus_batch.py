@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from tests.helpers import (
+    assert_output_conflict,
     normalize_pseudocode_call_arguments,
     run_cli,
     run_nexus_json,
     run_nexus_text,
+    shutdown_nexus_worker_without_save,
+    tiny_sum_local,
 )
 
 
@@ -51,7 +57,7 @@ def test_batch_child_output_preserves_sibling_input(
     proc = run_cli(idac_cmd, idac_env, args)
 
     assert proc.returncode == 1, proc.stderr or proc.stdout
-    assert "must not overwrite" in proc.stderr
+    assert_output_conflict(proc.stderr, script, "--out")
     assert script.read_text(encoding="utf-8") == source
     payload = json.loads(journal.read_text(encoding="utf-8"))
     assert payload["results"][0]["status"] == "failed"
@@ -77,7 +83,7 @@ def test_batch_bulk_artifacts_preserve_sibling_input(
     proc = run_cli(idac_cmd, idac_env, "batch", str(batch), "--out", str(journal), "-c", str(database))
 
     assert proc.returncode == 1, proc.stderr or proc.stdout
-    assert "must not overwrite" in proc.stderr
+    assert_output_conflict(proc.stderr, script, "--out-dir")
     assert script.read_text(encoding="utf-8") == source
     payload = json.loads(journal.read_text(encoding="utf-8"))
     assert payload["results"][0]["status"] == "failed"
@@ -93,6 +99,7 @@ def test_batch_reuses_batch_dir_and_updates_prototypes_and_locals(
     tmp_path: Path,
 ) -> None:
     database = copy_database(tiny_database)
+    target = tiny_sum_local(run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main"))
     batch_dir = tmp_path / "batch"
     batch_dir.mkdir()
 
@@ -111,7 +118,7 @@ def test_batch_reuses_batch_dir_and_updates_prototypes_and_locals(
                 "# batch commands inherit the wrapper's Nexus target",
                 "type declare --decl-file recovered_types.h",
                 "function prototype set add --decl-file proto_decl.h",
-                "function locals rename main v4 --new-name sum_value",
+                f"function locals rename main --local-id {target['local_id']} --new-name sum_value",
                 "function locals retype main sum_value --decl-file local_decl.h",
             ]
         )
@@ -136,13 +143,15 @@ def test_batch_reuses_batch_dir_and_updates_prototypes_and_locals(
     updated_proto = run_nexus_json(idac_cmd, idac_env, database, "function", "prototype", "show", "add")
     updated_locals = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
     type_info = run_nexus_json(idac_cmd, idac_env, database, "type", "show", "cli_batch_record")
-    decompiled = normalize_pseudocode_call_arguments(run_nexus_text(idac_cmd, idac_env, database, "decompile", "main"))
+    decompiled = normalize_pseudocode_call_arguments(
+        run_nexus_text(idac_cmd, idac_env, database, "decompile", "--f5", "main")
+    )
 
     assert isinstance(result, dict)
     assert result["ok"] is True
     assert result["commands_total"] == 4
     assert result["commands_failed"] == 0
-    assert all(step["status"] == "ok" for step in result["results"])
+    assert [step["status"] for step in result["results"]] == ["ok"] * 4
 
     assert isinstance(updated_proto, dict)
     assert "add(" in updated_proto["prototype"]
@@ -155,8 +164,8 @@ def test_batch_reuses_batch_dir_and_updates_prototypes_and_locals(
     assert isinstance(type_info, dict)
     assert type_info["name"] == "cli_batch_record"
 
-    assert "unsigned int sum_value;" in decompiled
-    assert "sum_value = add(2, 3);" in decompiled
+    assert re.search(r"\bunsigned\s+int\s+sum_value\s*;", decompiled)
+    assert re.search(r"\bsum_value\s*=\s*add\s*\(\s*2\s*,\s*3\s*\)\s*;", decompiled)
 
 
 def test_batch_saves_coordinated_function_rename_prototype_and_comment(
@@ -187,6 +196,48 @@ def test_batch_saves_coordinated_function_rename_prototype_and_comment(
     assert result["results"][-2]["result"] == prototype
     assert result["results"][-1]["result"] == comment
     assert comment["comment"] == "coordinated edits"
+
+
+def test_interrupted_batch_preview_preserves_only_completed_edits_on_reopen(
+    idac_cmd, idac_env, copy_database, tiny_database, tmp_path
+):
+    database = copy_database(tiny_database)
+    batch = tmp_path / "edits.idac"
+    batch.write_text(
+        "comment set main checkpointed\n"
+        "preview --out preview.json comment set main provisional\n"
+        "comment set main unexpected\n"
+    )
+    journal = tmp_path / "journal.json"
+    # Deliver cancellation just after the nested preview artifact becomes visible.
+    script = """
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from idac.cli import main
+replace = os.replace
+def publish(src, dst):
+    replace(src, dst)
+    if Path(dst).name == "preview.json":
+        raise KeyboardInterrupt
+with patch("os.replace", publish):
+    sys.exit(main(sys.argv[1:]))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, "batch", str(batch), "-c", str(database), "--out", str(journal)],
+        env=idac_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 130, result.stderr
+    payload = json.loads(journal.read_text())
+    assert [row["status"] for row in payload["results"]] == ["ok", "interrupted"]
+    assert payload["finalization"]["stage"] == "child_output"
+    assert json.loads((tmp_path / "preview.json").read_text())["undo"]["persisted"] is False
+    shutdown_nexus_worker_without_save(database, idac_env)
+    assert run_nexus_json(idac_cmd, idac_env, database, "comment", "show", "main")["comment"] == "checkpointed"
 
 
 def test_batch_defaults_to_stdout_json_without_out(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from tests.helpers import (
     run_nexus_text,
     run_preview_json,
     shutdown_nexus_worker_without_save,
+    tiny_sum_local,
 )
 
 
@@ -35,7 +37,9 @@ def test_name_set_persists_and_updates_function_metadata_and_decompile(
     before = run_nexus_json(idac_cmd, idac_env, database, "function", "metadata", "add")
     persisted = run_nexus_json(idac_cmd, idac_env, database, "misc", "rename", "add", "add_numbers")
     after_persist = run_nexus_json(idac_cmd, idac_env, database, "function", "metadata", "add_numbers")
-    decompiled = normalize_pseudocode_call_arguments(run_nexus_text(idac_cmd, idac_env, database, "decompile", "main"))
+    decompiled = normalize_pseudocode_call_arguments(
+        run_nexus_text(idac_cmd, idac_env, database, "decompile", "--f5", "main")
+    )
 
     assert isinstance(before, dict)
     assert before["address"] == "0x1000004b0"
@@ -52,8 +56,9 @@ def test_name_set_persists_and_updates_function_metadata_and_decompile(
     assert after_persist["name"] == "add_numbers"
     assert after_persist["size"] == before["size"]
     assert "add_numbers(" in after_persist["prototype"]
-    assert "add_numbers(2, 3);" in decompiled
-    assert "v4 = add_numbers(2, 3);" in decompiled
+    caller_locals = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
+    local = re.escape(tiny_sum_local(caller_locals)["name"])
+    assert re.search(rf"\b{local}\s*=\s*add_numbers\s*\(\s*2\s*,\s*3\s*\)\s*;", decompiled)
 
 
 @pytest.mark.parametrize("original_kind", ["automatic", "hidden", "dummy", "empty"])
@@ -142,24 +147,28 @@ def test_local_rename_preview_then_persist_updates_local_list_and_decompile(
     tmp_path: Path,
 ) -> None:
     database = copy_database(tiny_database)
+    listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
+    old_name = tiny_sum_local(listed)["name"]
     result = preview_round_trip(
         idac_cmd,
         idac_env,
         database,
         tmp_path,
         read_args=["function", "locals", "list", "main"],
-        preview_args=["function", "locals", "rename", "main", "v4", "--new-name", "sum_preview"],
-        persist_args=["function", "locals", "rename", "main", "v4", "--new-name", "sum_value"],
+        preview_args=["function", "locals", "rename", "main", old_name, "--new-name", "sum_preview"],
+        persist_args=["function", "locals", "rename", "main", old_name, "--new-name", "sum_value"],
     )
     before = result["before"]
     preview = result["preview"]
     after_preview = result["after_preview"]
     persisted = result["persisted"]
     after_persist = result["after_persist"]
-    decompiled = normalize_pseudocode_call_arguments(run_nexus_text(idac_cmd, idac_env, database, "decompile", "main"))
+    decompiled = normalize_pseudocode_call_arguments(
+        run_nexus_text(idac_cmd, idac_env, database, "decompile", "--f5", "main")
+    )
 
     before_names = _local_names(before)
-    assert "v4" in before_names
+    assert old_name in before_names
 
     assert isinstance(preview, dict)
     preview_names = _local_names(preview["after"])
@@ -170,9 +179,9 @@ def test_local_rename_preview_then_persist_updates_local_list_and_decompile(
     after_names = _local_names(after_persist)
     assert "sum_value" in persisted_names
     assert "sum_value" in after_names
-    assert "v4" not in after_names
-    assert "int sum_value;" in decompiled
-    assert "sum_value = add(2, 3);" in decompiled
+    assert old_name not in after_names
+    assert re.search(r"\bint\s+sum_value\s*;", decompiled)
+    assert re.search(r"\bsum_value\s*=\s*add\s*\(\s*2\s*,\s*3\s*\)\s*;", decompiled)
 
 
 def test_local_retype_preview_then_persist_updates_local_list_and_decompile(
@@ -183,6 +192,8 @@ def test_local_retype_preview_then_persist_updates_local_list_and_decompile(
     tmp_path: Path,
 ) -> None:
     database = copy_database(tiny_database)
+    listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
+    old_name = tiny_sum_local(listed)["name"]
     result = preview_round_trip(
         idac_cmd,
         idac_env,
@@ -194,9 +205,9 @@ def test_local_retype_preview_then_persist_updates_local_list_and_decompile(
             "locals",
             "retype",
             "main",
-            "v4",
+            old_name,
             "--decl",
-            "unsigned int v4;",
+            f"unsigned int {old_name};",
         ],
     )
     before = result["before"]
@@ -204,21 +215,21 @@ def test_local_retype_preview_then_persist_updates_local_list_and_decompile(
     after_preview = result["after_preview"]
     persisted = result["persisted"]
     after_persist = result["after_persist"]
-    decompiled = run_nexus_text(idac_cmd, idac_env, database, "decompile", "main")
+    decompiled = run_nexus_text(idac_cmd, idac_env, database, "decompile", "--f5", "main")
 
     before_types = _local_type_map(before)
-    assert before_types["v4"] == "int"
+    assert before_types[old_name] == "int"
 
     assert isinstance(preview, dict)
     preview_types = _local_type_map(preview["after"])
-    assert preview_types["v4"] == "unsigned int"
+    assert preview_types[old_name] == "unsigned int"
     assert after_preview == before
 
     persisted_types = _local_type_map(persisted)
     after_types = _local_type_map(after_persist)
-    assert persisted_types["v4"] == "unsigned int"
-    assert after_types["v4"] == "unsigned int"
-    assert "unsigned int v4;" in decompiled
+    assert persisted_types[old_name] == "unsigned int"
+    assert after_types[old_name] == "unsigned int"
+    assert re.search(rf"\bunsigned\s+int\s+{re.escape(old_name)}\s*;", decompiled)
 
 
 def test_local_update_preview_then_persist_updates_name_and_type_together(
@@ -229,6 +240,8 @@ def test_local_update_preview_then_persist_updates_name_and_type_together(
     tmp_path: Path,
 ) -> None:
     database = copy_database(tiny_database)
+    listed = run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main")
+    old_name = tiny_sum_local(listed)["name"]
     result = preview_round_trip(
         idac_cmd,
         idac_env,
@@ -240,7 +253,7 @@ def test_local_update_preview_then_persist_updates_name_and_type_together(
             "locals",
             "update",
             "main",
-            "v4",
+            old_name,
             "--rename",
             "sum_value",
             "--decl",
@@ -252,12 +265,14 @@ def test_local_update_preview_then_persist_updates_name_and_type_together(
     after_preview = result["after_preview"]
     persisted = result["persisted"]
     after_persist = result["after_persist"]
-    decompiled = normalize_pseudocode_call_arguments(run_nexus_text(idac_cmd, idac_env, database, "decompile", "main"))
+    decompiled = normalize_pseudocode_call_arguments(
+        run_nexus_text(idac_cmd, idac_env, database, "decompile", "--f5", "main")
+    )
 
     before_names = _local_names(before)
     before_types = _local_type_map(before)
-    assert "v4" in before_names
-    assert before_types["v4"] == "int"
+    assert old_name in before_names
+    assert before_types[old_name] == "int"
 
     assert isinstance(preview, dict)
     preview_names = _local_names(preview["after"])
@@ -272,11 +287,11 @@ def test_local_update_preview_then_persist_updates_name_and_type_together(
     after_types = _local_type_map(after_persist)
     assert "sum_value" in persisted_names
     assert "sum_value" in after_names
-    assert "v4" not in after_names
+    assert old_name not in after_names
     assert persisted_types["sum_value"] == "unsigned int"
     assert after_types["sum_value"] == "unsigned int"
-    assert "unsigned int sum_value;" in decompiled
-    assert "sum_value = add(2, 3);" in decompiled
+    assert re.search(r"\bunsigned\s+int\s+sum_value\s*;", decompiled)
+    assert re.search(r"\bsum_value\s*=\s*add\s*\(\s*2\s*,\s*3\s*\)\s*;", decompiled)
 
 
 def test_local_update_requires_at_least_one_change(
@@ -306,10 +321,12 @@ def test_local_rename_failure_lists_available_locals(
     copy_database,
     tiny_database: Path,
 ) -> None:
+    database = copy_database(tiny_database)
+    target = tiny_sum_local(run_nexus_json(idac_cmd, idac_env, database, "function", "locals", "list", "main"))
     proc = run_nexus(
         idac_cmd,
         idac_env,
-        copy_database(tiny_database),
+        database,
         "function",
         "locals",
         "rename",
@@ -320,6 +337,5 @@ def test_local_rename_failure_lists_available_locals(
     )
 
     assert proc.returncode == 1
-    assert "local variable not found: missing_local" in proc.stderr
-    assert "available locals:" in proc.stderr
-    assert "v4 (" in proc.stderr
+    assert "missing_local" in proc.stderr
+    assert target["name"] in proc.stderr

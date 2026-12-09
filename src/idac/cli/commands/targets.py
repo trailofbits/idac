@@ -1,32 +1,29 @@
 from __future__ import annotations
 
-import argparse
+import click
 
 from ... import nexus
-from ..argparse_utils import add_command, add_output_options, positive_timeout
-from .common import LocalCommandBinding, run_bound_local_command
+from ..command import Command, Invocation, add_group, positive_timeout
+from ..result import CommandResult
 
 
-def register(
-    root_parser: argparse.ArgumentParser, subparsers: argparse._SubParsersAction[argparse.ArgumentParser]
-) -> None:
-    parser = add_command(root_parser, subparsers, "targets", help_text="List ida-nexus database instances")
-    targets_subparsers = parser.add_subparsers(dest="targets_command")
+def _list(args: Invocation) -> CommandResult:
+    return CommandResult("list_targets", nexus.list_targets(timeout=args.selection.timeout))
 
-    child = add_command(parser, targets_subparsers, "list", help_text="List discovered Nexus instances")
-    add_output_options(child, default_format="text")
-    child.add_argument(
-        "--timeout", type=positive_timeout, default=argparse.SUPPRESS, help="Discovery probe timeout in seconds"
+
+def register(root: click.Group) -> None:
+    targets_group = add_group(root, "targets", "List ida-nexus database instances")
+    targets_group.add_command(
+        Command(
+            "list",
+            "List discovered Nexus instances",
+            _list,
+            nexus=False,
+            allow_preview=False,
+            params=[
+                click.Option(
+                    ["--timeout"], type=positive_timeout, metavar="SECONDS", help="Discovery probe timeout in seconds"
+                )
+            ],
+        )
     )
-    child.set_defaults(
-        run=run_bound_local_command,
-        _local_command_binding=LocalCommandBinding(
-            "list_targets", nexus.list_targets, keyword_attrs=(("timeout", "timeout"),)
-        ),
-        allow_batch=True,
-        allow_preview=False,
-        _accepts_timeout=True,
-    )
-
-
-__all__ = ["register"]

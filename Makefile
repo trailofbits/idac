@@ -11,28 +11,25 @@ else
 endif
 
 all:
-	@echo "Run my targets individually!"
+	@echo "make dev | lint | test | test-unit | test-integration"
 
 dev:
-	uv sync --group dev
+	uv run --exact --group dev python --version
 
 run:
 	uv run idac $(ARGS)
 
 lint:
-	uv sync --group lint
-	uv run ruff format --check
-	uv run ruff check
-	uv run ty check src
+	uv run --group lint ruff format --check
+	uv run --group lint ruff check
+	uv run --group lint ty check
 
 format:
-	uv sync --group lint
-	uv run ruff format
-	uv run ruff check --fix
+	uv run --group lint ruff format
+	uv run --group lint ruff check --fix
 
 test:
-	uv sync --group test
-	uv run pytest -q $(T) $(TEST_ARGS)
+	uv run --group test pytest -q $(T) $(TEST_ARGS)
 
 test-unit:
 	uv run pytest -q -m "not requires_ida"
